@@ -29,6 +29,8 @@ To fill in the branches, use the `svaob` alias of link:../../spring-versions[spr
 gbbpl $(svaob)
 ----
 
+`gbbpla` fills in every branch for you (the embargoed lts branches, the OSS branches, then the embargoed frozen and active branches, oldest to newest) and passes any extra options on, so `gbbpla --dry-run` previews the pull of every branch. `gbbpla --start BRANCH` leaves out the branches before BRANCH (BRANCH is included), for example `gbbpla --start 7.1.x`. An OSS branch is given by its bare name and the others in full, like `embargoed/lts/6.4.x`.
+
 == Usage
 
 [source,bash]

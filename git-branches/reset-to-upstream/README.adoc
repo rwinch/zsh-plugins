@@ -29,7 +29,7 @@ To fill in the branches, use the `svaob` alias of link:../../spring-versions[spr
 gbbrtu $(svaob)
 ----
 
-`gbbrtua` does that for you, adds `--embargoed` unless you give `--no-embargoed`, and passes any extra options on, so `gbbrtua --dry-run` previews a reset of every OSS branch, and `gbbrtua --undo` restores them.
+`gbbrtua` fills in every branch for you (the embargoed lts branches, the OSS branches, then the embargoed frozen and active branches, oldest to newest) and passes any extra options on, so `gbbrtua --dry-run` previews a reset of every branch, and `gbbrtua --undo` restores them. `gbbrtua --start BRANCH` leaves out the branches before BRANCH (BRANCH is included), for example `gbbrtua --start 7.1.x`. An OSS branch is given by its bare name and the others in full, like `embargoed/lts/6.4.x`.
 
 == Usage
 

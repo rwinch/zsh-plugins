@@ -1,11 +1,16 @@
 export PATH=$(dirname $0):${PATH}
+source ${0:A:h:h}/lib/gbb-names.zsh
 
 alias gbbf=git-branches-fetch
 
-# gbbf with the OSS branches and --embargoed filled in, extra options are passed on (--no-embargoed leaves the embargoed branches out)
+# gbbf with every branch filled in (lts, OSS, frozen and active), extra options are passed on
+# (--start BRANCH leaves out the branches before BRANCH)
 gbbfa() {
-	local -a embargoed=(--embargoed) no_embargoed
-	zparseopts -D -E -- -no-embargoed=no_embargoed
-	(( $#no_embargoed )) && embargoed=()
-	git-branches-fetch $(spring-versions --type oss --field branch --line) $embargoed "$@"
+	local -a start start_arg set
+	local out
+	zparseopts -D -E -- -start:=start
+	(( $#start )) && start_arg=(--start ${start[-1]#=})
+	out=$(gbb_branch_set $start_arg) || return 1
+	set=(${(f)out})
+	git-branches-fetch $set "$@"
 }

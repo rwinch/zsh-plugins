@@ -13,8 +13,8 @@ opts=(
 	'(-e --embargoed)'{-e,--embargoed}'[arguments are OSS generations, also push their embargoed branches]'
 	'(- *)'{-h,--help}'[display help message]'
 )
-# gbbpha already passes --embargoed, and adds --no-embargoed to leave it out
-[[ $service == gbbpha ]] && opts+=('--no-embargoed[leave the embargoed branches out]')
+# gbbpha fills in every branch itself, so it also takes --start
+[[ $service == gbbpha ]] && opts+=('--start[leave out the branches before this one]:branch:_zp_branches')
 
 _arguments -s $opts \
 	'*:branch:_zp_branches'

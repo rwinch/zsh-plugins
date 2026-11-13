@@ -1,0 +1,17 @@
+= git-branches lib
+
+Shell helpers shared by the link:../README.adoc[git-branches] plugins. The files are sourced, never executed, and have no alias.
+
+== gbb-names.zsh
+
+* `gbb_branch_set [--start BRANCH]` prints every branch the `a` commands (`gbbfa`, `gbbpla`, `gbbpha`, `gbbrtua`) work on, one per line, in plan order: the embargoed lts branches (from `spring-versions --type commercial`), the OSS branches (from `spring-versions --type oss`), then the embargoed frozen branches and the embargoed active branches. `--start BRANCH` leaves out everything before BRANCH, and BRANCH is included. A branch that is not in the set is an error.
+* `gbb_feature_branch BASE NAME` prints the feature branch of BASE: `feature/<branch>/<name>`, or `embargoed/<role>/feature/<generation>/<name>` for an embargoed BASE.
+* `gbb_feature_parse BRANCH` is the inverse: it sets the array `reply` to `(BASE NAME)` and succeeds for a feature branch, and fails for any other branch.
+
+== Tests
+
+[source,bash]
+----
+zsh test/test.sh
+DEBUG=1 zsh test/test.sh
+----

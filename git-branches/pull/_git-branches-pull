@@ -7,8 +7,14 @@ _zp_branches() {
 	_wanted branches expl 'branch' compadd -a branches
 }
 
-_arguments -s -S \
-	'(-n --dry-run)'{-n,--dry-run}'[fetch, validate and print what would happen, pull nothing]' \
-	'(-e --embargoed)'{-e,--embargoed}'[arguments are OSS generations, also pull their embargoed branches]' \
-	'(-h --help)'{-h,--help}'[display help message]' \
+local -a opts
+opts=(
+	'(-n --dry-run)'{-n,--dry-run}'[fetch, validate and print what would happen, pull nothing]'
+	'(-e --embargoed)'{-e,--embargoed}'[arguments are OSS generations, also pull their embargoed branches]'
+	'(-h --help)'{-h,--help}'[display help message]'
+)
+# gbbpla fills in every branch itself, so it also takes --start
+[[ $service == gbbpla ]] && opts+=('--start[leave out the branches before this one]:branch:_zp_branches')
+
+_arguments -s -S $opts \
 	'*:branch:_zp_branches'
