@@ -103,6 +103,12 @@ publish() {
 	git -C $S push -q $1 $2
 }
 
+t "wildcards" '
+	run "embargoed/*/main"; expect_rc 0; expect_out "embargoed/frozen/main"; expect_out "embargoed/active/main"; reject_out "7.0.x"
+	run "nothing/*"; expect_rc 1; expect_out "matches no local branch"
+	run --embargoed "7.*"; expect_rc 1; expect_out "cannot be used with --embargoed"
+'
+
 t "args: none, unknown option, duplicates, --releases removed" '
 	run; expect_rc 1
 	run -x a; expect_rc 1; expect_out "Unknown option"

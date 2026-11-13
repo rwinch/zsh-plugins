@@ -104,6 +104,27 @@ t "args: none, unknown option, duplicates, --releases is gone" '
 	run -r 7.0.1; expect_rc 1; expect_out "Unknown option"
 '
 
+t "wildcard: matches local branches (* also matches /), sorted, each once" '
+	commit_on $W embargoed/active/7.0.x fix.txt
+	commit_on $W embargoed/active/main fix.txt
+	git -C $W checkout -q 7.0.x
+	run -n "embargoed/active/*" embargoed/active/main; expect_rc 0
+	expect_out "embargoed/active/7.0.x"
+	expect_out "embargoed/active/main"
+	reject_out "embargoed/frozen"
+	reject_out "more than once"
+'
+
+t "wildcard: no match is an error" '
+	run "nothing/*"; expect_rc 1
+	expect_out "matches no local branch"
+'
+
+t "wildcard: not with --embargoed" '
+	run --embargoed "7.*"; expect_rc 1
+	expect_out "cannot be used with --embargoed"
+'
+
 t "up to date: nothing to reset" '
 	run 7.0.x; expect_rc 0; expect_out "Everything is up to date"
 '

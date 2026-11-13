@@ -9,6 +9,15 @@
 #     An OSS branch is given by its bare name (7.1.x), the others in full
 #     (embargoed/lts/6.4.x).
 #
+# gbb_has_glob ARG...
+#     Succeeds when one of the arguments has a wildcard (* ? [).
+#
+# gbb_expand_branches ARG...
+#     Sets the array `reply` to the arguments with every wildcard replaced by the
+#     local branches it matches (git branch names only, * also matches /), sorted
+#     by name, each branch once. An argument without a wildcard is kept as it is.
+#     A wildcard that matches no local branch is an error (returns 1).
+#
 # gbb_feature_branch BASE NAME
 #     Prints the feature branch of BASE:
 #       feature/<branch>/<name>                       for 7.1.x, main, ...
@@ -76,4 +85,38 @@ gbb_feature_parse() {
 	else
 		return 1
 	fi
+}
+
+gbb_has_glob() {
+	local a
+	for a in "$@"; do
+		[[ $a == *[\*\?\[]* ]] && return 0
+	done
+	return 1
+}
+
+gbb_expand_branches() {
+	local arg b matched
+	local -a all out
+	reply=()
+	all=(${(f)"$(git for-each-ref --format='%(refname)' refs/heads 2>/dev/null)"})
+	all=(${all#refs/heads/})
+	for arg in "$@"; do
+		if gbb_has_glob "$arg"; then
+			matched=0
+			for b in $all; do
+				if [[ $b == ${~arg} ]]; then
+					matched=1
+					(( ${out[(Ie)$b]} )) || out+=($b)
+				fi
+			done
+			if (( ! matched )); then
+				print -u2 "Error: '$arg' matches no local branch"
+				return 1
+			fi
+		else
+			(( ${out[(Ie)$arg]} )) || out+=($arg)
+		fi
+	done
+	reply=($out)
 }

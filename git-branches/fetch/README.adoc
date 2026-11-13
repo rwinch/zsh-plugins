@@ -10,6 +10,7 @@ A zsh plugin that fetches the remotes behind several branches and reports how ea
 * A diverged branch or an upstream that is gone is reported, not an error
 * Branches are validated first (exists locally, has an upstream) and all problems are reported together before anything is fetched
 * Follow up with link:../pull[git-branches-pull] to fast-forward the branches that are behind
+* A branch can be a wildcard, for example `gbbf 'embargoed/active/*'`. It matches local branch names (`*` also matches `/`), sorted by name, and a wildcard that matches no branch is an error. It cannot be combined with `--embargoed`
 
 == Installation
 

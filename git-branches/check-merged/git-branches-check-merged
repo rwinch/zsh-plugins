@@ -1,5 +1,7 @@
 #!/bin/zsh
 
+source "${0:A:h:h}/lib/gbb-names.zsh"
+
 # ---- options ----
 check_local=0            # --local
 check_remote=0           # --remote
@@ -42,6 +44,10 @@ OPTIONS:
                        (7.0.x 7.1.x main). Checks the same hops as
                        git-branches-merge-forward --embargoed.
   --help, -h           Display this help message
+
+A BRANCH can have wildcards (* ? [...]), quoted so that the shell leaves them
+alone: 'embargoed/active/*'. They match local branch names (* also matches /),
+sorted, and a wildcard that matches no branch is an error. Not with --embargoed.
 
 EXAMPLES:
   git-branches-check-merged 7.0.x 7.1.x main
@@ -236,6 +242,13 @@ while [[ $# -gt 0 ]]; do
 	esac
 done
 (( check_local || check_remote )) || check_local=1
+
+if gbb_has_glob "${branches[@]}"; then
+	(( embargoed )) && usage_error "A wildcard cannot be used with --embargoed (the arguments are generations)"
+	git rev-parse --git-dir > /dev/null 2>&1 || { echo "Error: Not in a git repository" >&2; exit 1; }
+	gbb_expand_branches "${branches[@]}" || exit 1
+	branches=("${reply[@]}")
+fi
 
 if [[ $embargoed -eq 1 ]]; then
 	[[ ${#branches[@]} -ge 1 ]] || usage_error "--embargoed needs at least one generation branch"

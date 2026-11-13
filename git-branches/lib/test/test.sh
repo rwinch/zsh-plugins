@@ -104,6 +104,46 @@ t "branch set: a failing spring-versions fails" '
 	expect_rc 1
 '
 
+# ---- wildcards ----
+# a repository with these local branches in $R/repo
+mkrepo() {
+	git init -q -b main $R/repo
+	git -C $R/repo -c user.name=t -c user.email=t@t commit -q --allow-empty -m base
+	local b
+	for b in 7.0.x 7.1.x embargoed/lts/6.4.x embargoed/active/7.0.x embargoed/active/main embargoed/active/feature/main/bug1 feature/main/bug1; do
+		git -C $R/repo branch $b
+	done
+}
+
+t "glob: has_glob" '
+	run "source $LIB; gbb_has_glob a b; echo \$?; gbb_has_glob a \"b*\"; echo \$?; gbb_has_glob \"7.?.x\"; echo \$?; gbb_has_glob \"[ab]\"; echo \$?"
+	[[ "$out" == "1
+0
+0
+0" ]] || { echo "got: $out"; false }
+'
+t "glob: expands against local branches, * matches /" '
+	mkrepo
+	run "source $LIB; cd $R/repo; gbb_expand_branches \"embargoed/active/*\" && print -r -- \$reply"
+	[[ "$out" == "embargoed/active/feature/main/bug1 embargoed/active/main embargoed/active/7.0.x" ]] || [[ "$out" == "embargoed/active/7.0.x embargoed/active/feature/main/bug1 embargoed/active/main" ]] || { echo "got: $out"; false }
+'
+t "glob: names stay in place, matches are not repeated" '
+	mkrepo
+	run "source $LIB; cd $R/repo; gbb_expand_branches main \"7.?.x\" 7.0.x gone && print -r -- \$reply"
+	[[ "$out" == "main 7.0.x 7.1.x gone" ]] || { echo "got: $out"; false }
+'
+t "glob: no match is an error" '
+	mkrepo
+	run "source $LIB; cd $R/repo; gbb_expand_branches main \"nothing/*\""
+	expect_rc 1
+	expect_out "matches no local branch"
+'
+t "glob: character classes" '
+	mkrepo
+	run "source $LIB; cd $R/repo; gbb_expand_branches \"7.[01].x\" && print -r -- \$reply"
+	[[ "$out" == "7.0.x 7.1.x" ]] || { echo "got: $out"; false }
+'
+
 # ---- feature branch names ----
 t "feature name: oss branch" '
 	run "source $LIB; gbb_feature_branch 7.1.x bug1; gbb_feature_branch main bug1"

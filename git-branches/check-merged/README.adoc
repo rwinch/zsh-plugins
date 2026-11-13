@@ -10,6 +10,7 @@ A zsh plugin that checks that a chain of branches is merged forward, on the loca
 * Read-only: nothing is fetched and nothing is changed, and worktrees may be dirty. Run `git fetch` first to check what is on the remote now.
 * Exits 0 when everything is merged and 1 otherwise, and lists the commits that are not merged
 * Problems (missing branch, missing upstream, missing remote ref) are collected and reported together
+* A branch can be a wildcard, for example `gbbcm 'embargoed/active/*'`. It matches local branch names (`*` also matches `/`), sorted by name, and a wildcard that matches no branch is an error. It cannot be combined with `--embargoed`
 
 == Installation
 

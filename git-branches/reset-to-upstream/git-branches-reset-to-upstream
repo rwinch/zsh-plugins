@@ -1,5 +1,7 @@
 #!/bin/zsh
 
+source "${0:A:h:h}/lib/gbb-names.zsh"
+
 # ---- options ----
 dry_run=0                # --dry-run
 undo=0                   # --undo
@@ -56,6 +58,10 @@ OPTIONS:
                        Each is reset together with embargoed/frozen/<generation>
                        and embargoed/active/<generation>.
   --help, -h           Display this help message
+
+A BRANCH can have wildcards (* ? [...]), quoted so that the shell leaves them
+alone: 'embargoed/active/*'. They match local branch names (* also matches /),
+sorted, and a wildcard that matches no branch is an error. Not with --embargoed.
 
 EXAMPLES:
   git-branches-reset-to-upstream 7.0.x main
@@ -321,6 +327,13 @@ for b in "${args[@]}"; do
 	fi
 	seen_arg[$b]=1
 done
+
+if gbb_has_glob "${args[@]}"; then
+	(( embargoed )) && usage_error "A wildcard cannot be used with --embargoed (the arguments are generations)"
+	git rev-parse --git-dir > /dev/null 2>&1 || { echo "Error: Not in a git repository" >&2; exit 1; }
+	gbb_expand_branches "${args[@]}" || exit 1
+	args=("${reply[@]}")
+fi
 
 if ! git rev-parse --git-dir > /dev/null 2>&1; then
 	echo "Error: Not in a git repository" >&2

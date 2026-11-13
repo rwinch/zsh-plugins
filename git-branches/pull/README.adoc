@@ -12,6 +12,7 @@ A zsh plugin that fast-forwards several branches to their remote tracked branche
 * `--dry-run` fetches, validates and prints the plan, and changes nothing
 * Everything is validated first (branch exists, has an upstream, not diverged, worktree clean) and all problems are reported together
 * Use link:../reset-to-upstream[git-branches-reset-to-upstream] for diverged branches
+* A branch can be a wildcard, for example `gbbpl 'embargoed/active/*'`. It matches local branch names (`*` also matches `/`), sorted by name, and a wildcard that matches no branch is an error. It cannot be combined with `--embargoed`
 
 == Installation
 

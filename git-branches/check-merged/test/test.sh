@@ -94,6 +94,11 @@ t() {
 }
 
 # ---------------------------------------------------------------------------
+t "wildcards" '
+	run "embargoed/frozen/*"; expect_out "embargoed/frozen/main"; reject_out "matches no local branch"
+	run "nothing/*" main; expect_rc 1; expect_out "matches no local branch"
+'
+
 t "args: no args, single branch, unknown option, duplicates, --releases is gone" '
 	run; expect_rc 1
 	run main; expect_rc 1; expect_out "single branch needs --embargoed"

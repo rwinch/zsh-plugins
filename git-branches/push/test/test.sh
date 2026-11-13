@@ -95,6 +95,11 @@ t() {
 }
 
 # ---------------------------------------------------------------------------
+t "wildcards" '
+	run --dry-run "embargoed/*/main"; expect_rc 0; reject_out "matches no local branch"
+	run "nothing/*"; expect_rc 1; expect_out "matches no local branch"
+'
+
 t "args: no args, unknown option, missing list, --help" '
 	run; expect_rc 1; expect_out "At least one branch is required"
 	run -x 7.0.x; expect_rc 1; expect_out "Unknown option"

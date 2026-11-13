@@ -104,6 +104,11 @@ advance() {
 	git -C $W fetch -q $1
 }
 
+t "wildcards" '
+	run --dry-run "embargoed/*/main"; expect_rc 0; expect_out "embargoed/frozen/main"; reject_out "matches no local branch"
+	run "nothing/*"; expect_rc 1; expect_out "matches no local branch"
+'
+
 t "args: none, unknown option, duplicates, --releases removed" '
 	run; expect_rc 1
 	run -x a; expect_rc 1; expect_out "Unknown option"

@@ -12,6 +12,7 @@ A zsh plugin that hard resets branches to their remote tracked branches, across 
 * The SHAs of discarded local commits are printed so they can be recovered
 * `--undo` moves every branch back to where it was before its most recent reset, found in the branch reflog. A branch that has moved since is a problem unless `--force-undo` is used, and a branch with no reset in its reflog is skipped. `--dry-run` works with it
 * Nothing is pushed
+* A branch can be a wildcard, for example `gbbrtu 'embargoed/active/*'`. It matches local branch names (`*` also matches `/`), sorted by name, and a wildcard that matches no branch is an error. It cannot be combined with `--embargoed`
 
 == Installation
 

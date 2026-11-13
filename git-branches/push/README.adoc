@@ -11,6 +11,7 @@ A zsh plugin that pushes several branches in one go, with `--embargoed` support 
 * Branches that already match their upstream are skipped, and when nothing is left it says so and exits 0
 * `--dry-run` validates and prints the plan and the push commands, and pushes nothing
 * Everything is validated first and all problems are reported together: the branch exists locally, has an upstream that still exists, and is not behind it. A diverged branch is a problem too.
+* A branch can be a wildcard, for example `gbbph 'embargoed/active/*'`. It matches local branch names (`*` also matches `/`), sorted by name, and a wildcard that matches no branch is an error. It cannot be combined with `--embargoed`
 
 == Installation
 
