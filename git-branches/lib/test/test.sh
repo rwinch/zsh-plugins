@@ -13,6 +13,10 @@ fail=0
 out=""
 rc=0
 
+# never use the signing or other settings of the user running the tests
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+
 # $R root. $R/bin has the stubs, put first on the PATH.
 setup() {
 	R=$(mktemp -d); R=${R:A}
