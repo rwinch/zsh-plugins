@@ -132,7 +132,7 @@ STUB
 	git -C $W commit -q -m "Fix the thing" -m "Longer description of the fix."
 	git -C $W checkout -q -b feature/main/bug1 main
 	git -C $W merge -q --no-edit -m "Merge branch '7.0.x' into 'main'" feature/7.0.x/bug1
-	git -C $W checkout -q -b feature/embargoed/frozen/7.0.x/bug1 embargoed/frozen/7.0.x
+	git -C $W checkout -q -b embargoed/frozen/feature/7.0.x/bug1 embargoed/frozen/7.0.x
 	git -C $W merge -q --no-edit -m "Merge branch '7.0.x' into '7.0.x'" feature/7.0.x/bug1
 	git -C $W checkout -q feature/7.0.x/bug1
 }
@@ -148,14 +148,14 @@ add_generations() {
 	local b
 	git -C $W checkout -q -b feature/7.1.x/bug1 7.1.x
 	git -C $W merge -q -X ours --no-edit -m "Merge branch '7.0.x' into '7.1.x'" feature/7.0.x/bug1
-	git -C $W checkout -q -b feature/embargoed/frozen/7.1.x/bug1 embargoed/frozen/7.1.x
+	git -C $W checkout -q -b embargoed/frozen/feature/7.1.x/bug1 embargoed/frozen/7.1.x
 	git -C $W merge -q -X ours --no-edit -m "m" feature/7.1.x/bug1
-	git -C $W merge -q -X ours --no-edit -m "m" feature/embargoed/frozen/7.0.x/bug1
-	git -C $W checkout -q -b feature/embargoed/active/7.0.x/bug1 embargoed/active/7.0.x
-	git -C $W merge -q -X ours --no-edit -m "m" feature/embargoed/frozen/7.0.x/bug1
-	git -C $W checkout -q -b feature/embargoed/active/7.1.x/bug1 embargoed/active/7.1.x
-	git -C $W merge -q -X ours --no-edit -m "m" feature/embargoed/frozen/7.1.x/bug1
-	git -C $W merge -q -X ours --no-edit -m "m" feature/embargoed/active/7.0.x/bug1
+	git -C $W merge -q -X ours --no-edit -m "m" embargoed/frozen/feature/7.0.x/bug1
+	git -C $W checkout -q -b embargoed/active/feature/7.0.x/bug1 embargoed/active/7.0.x
+	git -C $W merge -q -X ours --no-edit -m "m" embargoed/frozen/feature/7.0.x/bug1
+	git -C $W checkout -q -b embargoed/active/feature/7.1.x/bug1 embargoed/active/7.1.x
+	git -C $W merge -q -X ours --no-edit -m "m" embargoed/frozen/feature/7.1.x/bug1
+	git -C $W merge -q -X ours --no-edit -m "m" embargoed/active/feature/7.0.x/bug1
 	git -C $W checkout -q feature/7.0.x/bug1
 	print -r -- "7.1.3" >> $FIX/ms_acme_proj.txt
 }
@@ -164,7 +164,7 @@ num_of() { print -r -- "$out" | grep -E "created .*pull/[0-9]+ +$1\$" | sed -E "
 
 # Branches nobody asked for: only the OSS ones
 oss_only() {
-	git -C $W branch -qD feature/embargoed/frozen/7.0.x/bug1
+	git -C $W branch -qD embargoed/frozen/feature/7.0.x/bug1
 }
 
 run() {
@@ -222,8 +222,8 @@ t "args: help, missing command, unknown command and option" '
 t "feature: taken from the current branch, or required" '
 	run create -n; expect_rc 0; expect_out "feature .bug1."
 	git -C $W checkout -q main
-	run create -n; expect_rc 1; expect_out "not a feature/<branch>/<name> branch"
-	run create -n nope; expect_rc 1; expect_out "no branches named feature/<branch>/nope"
+	run create -n; expect_rc 1; expect_out "is not a feature branch"
+	run create -n nope; expect_rc 1; expect_out "no feature branches named nope"
 	run create -n bug1; expect_rc 0
 '
 
@@ -231,10 +231,10 @@ t "dry run: prints the plan and changes nothing" '
 	run create -n --yes; expect_rc 0
 	expect_out "Push remotes: OSS branches -> me \(your fork\), embargoed branches -> commercial"
 	expect_out "\(1\) feature/7.0.x/bug1 +-> +7.0.x +acme/proj +create"
-	expect_out "\(3\) feature/embargoed/frozen/7.0.x/bug1 +-> +embargoed/frozen/7.0.x +acme/proj-commercial +create"
+	expect_out "\(3\) embargoed/frozen/feature/7.0.x/bug1 +-> +embargoed/frozen/7.0.x +acme/proj-commercial +create"
 	expect_out "\(2\) feature/main/bug1 +-> +main +acme/proj +create"
 	expect_out "git push -u me feature/7.0.x/bug1"
-	expect_out "git push -u commercial feature/embargoed/frozen/7.0.x/bug1"
+	expect_out "git push -u commercial embargoed/frozen/feature/7.0.x/bug1"
 	expect_out "head: +me:feature/7.0.x/bug1"
 	expect_out "Dry run: nothing was pushed or created"
 	no_writes
@@ -243,17 +243,17 @@ t "dry run: prints the plan and changes nothing" '
 
 t "origin: a branch whose tip is not a merge is an original change, with its own title and no Merge" '
 	add_generations
-	git -C $W checkout -q -B feature/embargoed/active/7.0.x/bug1 embargoed/active/7.0.x
+	git -C $W checkout -q -B embargoed/active/feature/7.0.x/bug1 embargoed/active/7.0.x
 	echo hand > $W/hand.txt; git -C $W add hand.txt
 	git -C $W commit -q -m "Fix the thing by hand" -m "Applied without a merge."
 	run create -n --yes; expect_rc 0
-	local blk=$(print -r -- "$out" | awk "/feature\/embargoed\/active\/7.0.x\/bug1 +->/ {p=1; next} /^  \([0-9]+\)/ {p=0} p")
+	local blk=$(print -r -- "$out" | awk "/embargoed\/active\/feature\/7.0.x\/bug1 +->/ {p=1; next} /^  \([0-9]+\)/ {p=0} p")
 	print -r -- "$blk" | grep -qE "title: +Fix the thing by hand$"
 	print -r -- "$blk" | grep -qE "body: +Applied without a merge."
 	! print -r -- "$blk" | grep -q "status: forward-port"
 	expect_out "active/7.0.x +acme/proj-commercial +create \(original change, not a merge\)"
 	run create -n --yes --title "Own title"; expect_rc 0
-	local blk=$(print -r -- "$out" | awk "/feature\/embargoed\/active\/7.0.x\/bug1 +->/ {p=1; next} /^  \([0-9]+\)/ {p=0} p")
+	local blk=$(print -r -- "$out" | awk "/embargoed\/active\/feature\/7.0.x\/bug1 +->/ {p=1; next} /^  \([0-9]+\)/ {p=0} p")
 	print -r -- "$blk" | grep -qE "title: +Own title$"
 '
 
@@ -269,11 +269,11 @@ t "defaults: first PR from the commit, forward PRs link to it" '
 	called "pr create -R acme/proj --base 7.0.x --head me:feature/7.0.x/bug1 --title Fix the thing --body Longer description of the fix. --assignee @me --milestone 7.0.9"
 	not_called "--base 7.0.x --head me:feature/7.0.x/bug1 --title Fix the thing --body Longer description of the fix. --assignee @me --label"
 	called "pr create -R acme/proj --base main --head me:feature/main/bug1 --title Fix the thing --body Forward merge of gh-100 --assignee @me --label status: forward-port --milestone 7.2.0"
-	called "pr create -R acme/proj-commercial --base embargoed/frozen/7.0.x --head feature/embargoed/frozen/7.0.x/bug1 --title Fix the thing --body Merge of acme/proj#100 into embargoed/frozen/7.0.x --assignee @me --label status: forward-port"
+	called "pr create -R acme/proj-commercial --base embargoed/frozen/7.0.x --head embargoed/frozen/feature/7.0.x/bug1 --title Fix the thing --body Merge of acme/proj#100 into embargoed/frozen/7.0.x --assignee @me --label status: forward-port"
 	[[ "$(grep -F "proj-commercial --base" $CALLS)" != *--milestone* ]]
 	pushed fork feature/7.0.x/bug1
 	pushed fork feature/main/bug1
-	pushed commercial feature/embargoed/frozen/7.0.x/bug1
+	pushed commercial embargoed/frozen/feature/7.0.x/bug1
 	! pushed oss feature/7.0.x/bug1
 	expect_out "created +https://github.com/acme/proj/pull/100 +7.0.x"
 	expect_out "Done! 3 pull request\(s\): 3 created, 0 updated"
@@ -295,11 +295,11 @@ t "remote: no fork remote falls back to oss, none at all fails" '
 t "remote: embargoed branches need the commercial remote and never go anywhere else" '
 	git -C $W remote remove commercial
 	run create --yes; expect_rc 1
-	expect_out "feature/embargoed/frozen/7.0.x/bug1: embargoed branches must be pushed to the .commercial. remote"
+	expect_out "embargoed/frozen/feature/7.0.x/bug1: embargoed branches must be pushed to the .commercial. remote"
 	no_writes
 	! pushed fork feature/7.0.x/bug1
-	! pushed oss feature/embargoed/frozen/7.0.x/bug1
-	! pushed fork feature/embargoed/frozen/7.0.x/bug1
+	! pushed oss embargoed/frozen/feature/7.0.x/bug1
+	! pushed fork embargoed/frozen/feature/7.0.x/bug1
 '
 
 t "validation: a missing milestone is reported with the hint" '
@@ -371,10 +371,10 @@ t "embargoed: every PR links the PR of its own generation and none gets a milest
 	run create --yes; expect_rc 0
 	local oss70=$(num_of 7.0.x) oss71=$(num_of 7.1.x) f70=$(num_of embargoed/frozen/7.0.x) f71=$(num_of embargoed/frozen/7.1.x)
 	[[ -n $oss70 && -n $oss71 && -n $f70 && -n $f71 ]]
-	called "--base embargoed/frozen/7.0.x --head feature/embargoed/frozen/7.0.x/bug1 --title Fix the thing --body Merge of acme/proj#$oss70 into embargoed/frozen/7.0.x"
-	called "--base embargoed/frozen/7.1.x --head feature/embargoed/frozen/7.1.x/bug1 --title Fix the thing --body Merge of acme/proj#$oss71 into embargoed/frozen/7.1.x"
-	called "--base embargoed/active/7.0.x --head feature/embargoed/active/7.0.x/bug1 --title Fix the thing --body Merge of #$f70 into embargoed/active/7.0.x"
-	called "--base embargoed/active/7.1.x --head feature/embargoed/active/7.1.x/bug1 --title Fix the thing --body Merge of #$f71 into embargoed/active/7.1.x"
+	called "--base embargoed/frozen/7.0.x --head embargoed/frozen/feature/7.0.x/bug1 --title Fix the thing --body Merge of acme/proj#$oss70 into embargoed/frozen/7.0.x"
+	called "--base embargoed/frozen/7.1.x --head embargoed/frozen/feature/7.1.x/bug1 --title Fix the thing --body Merge of acme/proj#$oss71 into embargoed/frozen/7.1.x"
+	called "--base embargoed/active/7.0.x --head embargoed/active/feature/7.0.x/bug1 --title Fix the thing --body Merge of #$f70 into embargoed/active/7.0.x"
+	called "--base embargoed/active/7.1.x --head embargoed/active/feature/7.1.x/bug1 --title Fix the thing --body Merge of #$f71 into embargoed/active/7.1.x"
 	[[ "$(grep -F "proj-commercial --base" $CALLS | grep -c -- --milestone)" == 0 ]]
 	[[ "$(grep -F "pr create -R acme/proj --base" $CALLS | grep -c -- --milestone)" == 3 ]]
 '
@@ -388,14 +388,14 @@ t "embargoed: an explicit --milestone is applied to every PR" '
 t "embargoed: a chain of only embargoed branches keeps the milestone of the first PR" '
 	git -C $W branch -qD feature/7.0.x/bug1 2>/dev/null || { git -C $W checkout -q main; git -C $W branch -qD feature/7.0.x/bug1 }
 	git -C $W branch -qD feature/main/bug1
-	git -C $W checkout -q feature/embargoed/frozen/7.0.x/bug1
+	git -C $W checkout -q embargoed/frozen/feature/7.0.x/bug1
 	run create -n --yes; expect_rc 0
 	expect_out "milestone: 7.0.9.1 "
 '
 
 t "embargoed: a re-run edits the PR and leaves its milestone alone" '
 	prs acme/proj feature/7.0.x/bug1 7.0.x 100 OPEN "Fix the thing" me ""
-	prs acme/proj-commercial feature/embargoed/frozen/7.0.x/bug1 embargoed/frozen/7.0.x 300 OPEN old acme ""
+	prs acme/proj-commercial embargoed/frozen/feature/7.0.x/bug1 embargoed/frozen/7.0.x 300 OPEN old acme ""
 	run create --yes; expect_rc 0
 	called "pr edit 300 -R acme/proj-commercial --title Fix the thing --body Merge of acme/proj#100 into embargoed/frozen/7.0.x"
 	[[ "$(grep -F "pr edit 300" $CALLS)" != *--milestone* ]]
@@ -437,7 +437,7 @@ t "labels: asks for in:/type: labels, once per repository, applied to that repos
 	expect_out "1\) in: config|1\) in: web"
 	called "--head me:feature/7.0.x/bug1 --title Fix the thing --body Longer description of the fix. --assignee @me --label in: web --label type: bug --milestone 7.0.9"
 	called "--head me:feature/main/bug1 --title Fix the thing --body Forward merge of gh-100 --assignee @me --label status: forward-port --label in: web --label type: bug --milestone 7.2.0"
-	called "--head feature/embargoed/frozen/7.0.x/bug1 --title Fix the thing --body Merge of acme/proj#100 into embargoed/frozen/7.0.x --assignee @me --label status: forward-port --label type: bug"
+	called "--head embargoed/frozen/feature/7.0.x/bug1 --title Fix the thing --body Merge of acme/proj#100 into embargoed/frozen/7.0.x --assignee @me --label status: forward-port --label type: bug"
 '
 
 t "labels: not asked with --yes, with an in: or type: label given, or when a PR has one" '
@@ -467,7 +467,7 @@ t "labels: a number that is not in the list stops the run" '
 view_fixture() {
 	viewpr acme/proj feature/7.0.x/bug1 7.0.x 20101 open "Fix the thing" 7.0.9 approved "passed 12/12" me
 	viewpr acme/proj feature/main/bug1 main 20102 draft "Merge Fix the thing" 7.2.0 - "failed 1" me
-	viewpr acme/proj-commercial feature/embargoed/frozen/7.0.x/bug1 embargoed/frozen/7.0.x 950 open "Merge Fix the thing into embargoed/frozen/7.0.x" - - "pending 8/12" acme
+	viewpr acme/proj-commercial embargoed/frozen/feature/7.0.x/bug1 embargoed/frozen/7.0.x 950 open "Merge Fix the thing into embargoed/frozen/7.0.x" - - "pending 8/12" acme
 }
 # checkstep REPO NUMBER STEP RC TEXT...: what gh pr checks prints at its STEPth call, and its exit code
 checkstep() {
@@ -498,7 +498,7 @@ t "view: a branch without a pull request is shown as not created" '
 	git -C $W config branch.feature/main/bug1.remote me
 	run view; expect_rc 0
 	expect_out "- +- +main +not created +- +- +\\(pushed, no pull request\\)"
-	expect_out "- +- +embargoed/frozen/7.0.x +not created +- +- +\\(branch feature/embargoed/frozen/7.0.x/bug1 not pushed\\)"
+	expect_out "- +- +embargoed/frozen/7.0.x +not created +- +- +\\(branch embargoed/frozen/feature/7.0.x/bug1 not pushed\\)"
 '
 
 t "view: merged and closed pull requests are shown, an open one wins, other owners are ignored" '
@@ -552,7 +552,7 @@ t "view: --web opens every pull request, and the options are checked" '
 checks_fixture() {
 	viewpr acme/proj feature/7.0.x/bug1 7.0.x 20101 open "Fix the thing" 7.0.9 - - me
 	viewpr acme/proj feature/main/bug1 main 20102 open "Merge Fix the thing" 7.2.0 - - me
-	viewpr acme/proj-commercial feature/embargoed/frozen/7.0.x/bug1 embargoed/frozen/7.0.x 950 open "Merge" - - - acme
+	viewpr acme/proj-commercial embargoed/frozen/feature/7.0.x/bug1 embargoed/frozen/7.0.x 950 open "Merge" - - - acme
 }
 
 t "checks: shows what gh pr checks prints for every PR, and exits 0 when all passed" '
@@ -662,6 +662,55 @@ t "checks: --web opens the checks, --json prints them" '
 	[[ "$(json_field ".[0].pr")" == 20101 ]]
 	[[ "$(json_field ".[0].checks[0].name")" == build ]]
 	[[ "$(json_field ".[1].checks | length")" == 0 ]]
+'
+
+t "close: closes the pull requests of the branches that match the glob" '
+	view_fixture
+	run close "feature/*/bug1"; expect_rc 0
+	expect_out "acme/proj#20101  feature/7.0.x/bug1  open"
+	expect_out "acme/proj#20102  feature/main/bug1  open"
+	reject_out "embargoed"
+	expect_out "Closed 2 pull request"
+	called "pr close 20101 -R acme/proj"
+	called "pr close 20102 -R acme/proj"
+	not_called "pr close 950"
+'
+
+t "close: embargoed feature branches use the commercial repository, no glob means the current feature name" '
+	view_fixture
+	run close; expect_rc 0
+	called "pr close 20101 -R acme/proj"
+	called "pr close 950 -R acme/proj-commercial"
+'
+
+t "close: --dry-run closes nothing" '
+	view_fixture
+	run close -n "*bug1"; expect_rc 0
+	expect_out "Dry run: nothing was closed"
+	no_writes
+'
+
+t "close: nothing is closed unless all of them are open" '
+	viewpr acme/proj feature/7.0.x/bug1 7.0.x 20101 open "Fix the thing" 7.0.9 - "passed 1/1" me
+	viewpr acme/proj feature/main/bug1 main 20102 merged "Merge" 7.2.0 approved "passed 1/1" me
+	run close "feature/*/bug1"; expect_rc 1
+	expect_out "#20102 feature/main/bug1 is merged, not open"
+	no_writes
+	run close "feature/7.0.x/*"; expect_rc 0
+	called "pr close 20101 -R acme/proj"
+'
+
+t "close: a branch without a pull request, a branch outside the convention, no match" '
+	viewpr acme/proj feature/7.0.x/bug1 7.0.x 20101 open "Fix the thing" 7.0.9 - "passed 1/1" me
+	run close "feature/*/bug1"; expect_rc 1
+	expect_out "feature/main/bug1: there is no pull request"
+	no_writes
+	git -C $W branch other 7.0.x
+	run close other; expect_rc 1
+	expect_out "other: not a feature branch"
+	run close "nothing/*"; expect_rc 1
+	expect_out "matches no feature branch"
+	no_writes
 '
 
 echo ""

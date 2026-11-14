@@ -1,0 +1,350 @@
+#!/bin/zsh
+
+source "${0:A:h:h}/lib/gbb-names.zsh"
+
+# ---- options ----
+dry_run=0                # --dry-run
+force=0                  # --force
+undo=0                   # --undo
+force_undo=0             # --force-undo
+done_word="reset"
+typeset -a args          # positional args, in order
+
+typeset -a wt_branches wt_paths
+typeset -a features      # feature branches to reset from, in order
+typeset -a all_branches  # the real branches, parallel to features
+typeset -A feat_of       # real branch -> feature branch
+typeset -A b_state       # real branch -> same | reset
+typeset -A b_count       # real branch -> commits the feature branch has that it lacks
+typeset -A b_lost        # real branch -> commits only the real branch has (discarded)
+typeset -A u_state u_old u_new u_cur u_count
+typeset -a problems
+
+invoke_dir=""
+nl=$'\n'
+
+usage() {
+	cat <<EOF
+Usage: git-branches-reset-to-feature [OPTIONS] [FEATURE-BRANCH ...]
+       git-branches-reset-to-feature --undo [OPTIONS] FEATURE-BRANCH [FEATURE-BRANCH ...]
+
+Hard reset each real branch to its feature branch, for work that was done on a
+feature branch (feature/<branch>/<name>, embargoed/<role>/feature/<generation>/<name>)
+and now belongs on the real branch. FEATURE-BRANCH is the full name of a feature
+branch, or a wildcard (* ? [...], quoted) that matches local feature branches. A bare
+name such as bug1 is an error. Without arguments the feature branch checked out in
+the current worktree is used. gbbrtfa NAME does this for every branch.
+
+The real branch is reset in the worktree where it is checked out. When only the
+feature branch is checked out (see gbbfs), that worktree is switched back to the real
+branch first. Otherwise the branch is moved with 'git branch -f'. The feature branches
+are kept.
+
+Everything is validated before anything changes, and all problems are reported
+together: every feature branch exists, the real branches exist, their worktrees (and
+the worktrees of the feature branches) are clean, and no real branch has commits that
+the feature branch lacks (they would be discarded: see --force).
+
+OPTIONS:
+  --dry-run, -n        Validate and print what would happen. Nothing is changed.
+  --force, -F          Reset even when the real branch has commits that are not in
+                       the feature branch (they are discarded, their SHAs are printed).
+  --undo, -u           Move every real branch back to where it was before its most
+                       recent reset by this command, found in the branch reflog. A branch
+                       that has moved since that reset is a problem and nothing is
+                       undone. A branch with no reset in its reflog is skipped. The
+                       worktrees are not switched back to the feature branches. The
+                       FEATURE-BRANCH arguments are required.
+  --force-undo         Like --undo, but also restore branches that have moved since.
+  --help, -h           Display this help message
+
+EXAMPLES:
+  git-branches-reset-to-feature                         # the feature branch of this worktree
+  git-branches-reset-to-feature feature/7.0.x/bug1
+  git-branches-reset-to-feature 'feature/*/bug1' 'embargoed/*/feature/*/bug1'
+  git-branches-reset-to-feature --undo feature/7.0.x/bug1
+
+EOF
+}
+
+usage_error() {
+	echo "Error: $1" >&2
+	echo "Run 'git-branches-reset-to-feature --help' for usage." >&2
+	exit 1
+}
+
+problem() { problems+=("$1") }
+
+fail_if_problems() {
+	[[ ${#problems[@]} -eq 0 ]] && return 0
+	local p first l
+	echo "Error: ${#problems[@]} problem(s) found. Nothing was $done_word:" >&2
+	for p in "${problems[@]}"; do
+		first=1
+		for l in "${(@f)p}"; do
+			if (( first )); then echo "  - $l" >&2; first=0; else echo "      $l" >&2; fi
+		done
+	done
+	exit 1
+}
+
+build_worktree_map() {
+	local current_path="" line ref
+	wt_branches=(); wt_paths=()
+	while IFS= read -r line; do
+		case "$line" in
+			"worktree "*) current_path="${line#worktree }" ;;
+			"branch "*) ref="${line#branch }"; wt_branches+=("${ref#refs/heads/}"); wt_paths+=("$current_path") ;;
+			"") current_path="" ;;
+		esac
+	done < <(git -C "$invoke_dir" worktree list --porcelain)
+}
+
+worktree_for_branch() {
+	local i
+	for (( i = 1; i <= ${#wt_branches[@]}; i++ )); do
+		if [[ "${wt_branches[$i]}" == "$1" ]]; then echo "${wt_paths[$i]}"; return 0; fi
+	done
+	return 1
+}
+
+branch_exists() { git show-ref --verify --quiet "refs/heads/$1" }
+
+in_progress_state() {
+	local dir="$1" gd f
+	gd=$(git -C "$dir" rev-parse --absolute-git-dir 2>/dev/null) || return 1
+	for f in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
+		[[ -e "$gd/$f" ]] && return 0
+	done
+	return 1
+}
+
+check_dir() {
+	local d="$1" label="$2" st
+	st=$(git -C "$d" status --porcelain)
+	[[ -n "$st" ]] && problem "$label: working tree not clean, ${#${(f)st}} change(s) ($d)"
+	in_progress_state "$d" && problem "$label: a merge, cherry-pick, revert or rebase is in progress ($d)"
+}
+
+validate_local() {
+	local i b f d
+	local -A checked
+	for (( i = 1; i <= ${#features[@]}; i++ )); do
+		f="${features[$i]}"; b="${all_branches[$i]}"
+		if ! branch_exists "$f"; then
+			problem "$f: feature branch does not exist"
+			continue
+		fi
+		if ! branch_exists "$b"; then
+			problem "$b: branch does not exist locally (the base of $f)${nl}git branch $b <remote>/$b"
+			continue
+		fi
+		for d in "$(worktree_for_branch "$b")" "$(worktree_for_branch "$f")"; do
+			[[ -z "$d" || -n "${checked[$d]}" ]] && continue
+			checked[$d]=1
+			check_dir "$d" "$b"
+		done
+	done
+}
+
+plural() { (( $1 == 1 )) && echo "$1 commit" || echo "$1 commits" }
+
+evaluate() {
+	local i b f
+	for (( i = 1; i <= ${#features[@]}; i++ )); do
+		f="${features[$i]}"; b="${all_branches[$i]}"
+		b_count[$b]=$(git rev-list --count "refs/heads/$b..refs/heads/$f")
+		b_lost[$b]=$(git rev-list --count "refs/heads/$f..refs/heads/$b")
+		if [[ "$(git rev-parse "refs/heads/$b")" == "$(git rev-parse "refs/heads/$f")" ]]; then
+			b_state[$b]=same
+		else
+			b_state[$b]=reset
+			if (( b_lost[$b] > 0 && ! force )); then
+				problem "$b: has $(plural ${b_lost[$b]}) that $f lacks, they would be discarded${nl}use --force to reset anyway"
+			fi
+		fi
+	done
+}
+
+print_plan() {
+	local i b f d w1=0 w2=0 where note
+	for b in "${all_branches[@]}"; do (( ${#b} > w1 )) && w1=${#b}; done
+	for f in "${features[@]}"; do (( ${#f} > w2 )) && w2=${#f}; done
+	echo ""
+	echo "Plan (git reset --hard to the feature branch):"
+	for (( i = 1; i <= ${#features[@]}; i++ )); do
+		f="${features[$i]}"; b="${all_branches[$i]}"
+		if [[ "${b_state[$b]}" == same ]]; then
+			printf "  %-${w1}s <- %-${w2}s  same commit, skipped\n" "$b" "$f"
+			continue
+		fi
+		if d=$(worktree_for_branch "$b"); then
+			where="$d"
+		elif d=$(worktree_for_branch "$f"); then
+			where="$d (switched back to $b)"
+		else
+			where="(not checked out, moving branch)"
+		fi
+		note=""
+		(( b_lost[$b] > 0 )) && note="  discards $(plural ${b_lost[$b]})"
+		printf "  %-${w1}s <- %-${w2}s  %-10s %s%s\n" "$b" "$f" "$(plural ${b_count[$b]})" "$where" "$note"
+	done
+	echo ""
+}
+
+# Per real branch, the most recent reset to its feature branch by this command in the reflog
+# ('reset: moving to refs/heads/<f>' in a worktree, 'branch: Reset to refs/heads/<f>' for a moved branch).
+plan_undo() {
+	local i b f want subj j found
+	local -a lines
+	for (( i = 1; i <= ${#features[@]}; i++ )); do
+		f="${features[$i]}"; b="${all_branches[$i]}"
+		want="refs/heads/$f"
+		lines=("${(@f)$(git reflog show --format='%H %gs' "refs/heads/$b")}")
+		found=0
+		for (( j = 1; j < ${#lines[@]}; j++ )); do
+			subj="${lines[j]#* }"
+			if [[ "$subj" == "reset: moving to $want" || "$subj" == "branch: Reset to $want" ]]; then found=$j; break; fi
+		done
+		if (( found == 0 )); then u_state[$b]=none; continue; fi
+		u_new[$b]="${lines[found]%% *}"
+		u_old[$b]="${lines[found+1]%% *}"
+		u_cur[$b]=$(git rev-parse "refs/heads/$b")
+		if [[ "${u_cur[$b]}" == "${u_old[$b]}" ]]; then u_state[$b]=same; continue; fi
+		u_state[$b]=restore
+		u_count[$b]=$(git rev-list --count "${u_cur[$b]}..${u_old[$b]}")
+		if [[ "${u_cur[$b]}" != "${u_new[$b]}" && $force_undo -eq 0 ]]; then
+			problem "$b: has moved since the reset (now at ${u_cur[$b]:0:7}, the reset left it at ${u_new[$b]:0:7})${nl}use --force-undo to restore it anyway, which discards the commits made since"
+		fi
+	done
+}
+
+print_undo_plan() {
+	local b w=0 d where
+	for b in "${all_branches[@]}"; do (( ${#b} > w )) && w=${#b}; done
+	echo ""
+	(( dry_run )) && echo "Would undo:" || echo "Undo plan:"
+	for b in "${all_branches[@]}"; do
+		case "${u_state[$b]}" in
+			none) printf "  %-${w}s  no reset found in the reflog, skipped\n" "$b" ;;
+			same) printf "  %-${w}s  already at %s, nothing to undo\n" "$b" "${u_old[$b]:0:7}" ;;
+			restore)
+				if d=$(worktree_for_branch "$b"); then where="in $d"; else where="(not checked out, moving branch)"; fi
+				printf "  %-${w}s  at %s, was %s before the reset (%s restored)  %s\n" "$b" "${u_cur[$b]:0:7}" "${u_old[$b]:0:7}" "$(plural ${u_count[$b]})" "$where"
+				;;
+		esac
+	done
+	echo ""
+}
+
+# ---------------------------------------------------------------------------
+while [[ $# -gt 0 ]]; do
+	case $1 in
+		--dry-run|-n) dry_run=1; shift ;;
+		--force|-F) force=1; shift ;;
+		--undo|-u) undo=1; shift ;;
+		--force-undo) undo=1; force_undo=1; shift ;;
+		--help|-h) usage; exit 0 ;;
+		-*) usage_error "Unknown option: $1" ;;
+		*) args+=("$1"); shift ;;
+	esac
+done
+
+git rev-parse --git-dir > /dev/null 2>&1 || { echo "Error: Not in a git repository" >&2; exit 1; }
+invoke_dir=$(git rev-parse --show-toplevel 2>/dev/null)
+[[ -n "$invoke_dir" ]] || { echo "Error: Must be run from a worktree (not a bare repository)" >&2; exit 1; }
+(( undo )) && done_word="undone"
+(( force && undo )) && usage_error "--force does not apply to --undo (see --force-undo)"
+
+if [[ ${#args[@]} -eq 0 ]]; then
+	(( undo )) && usage_error "--undo needs the FEATURE-BRANCH arguments (the worktree is back on the real branch)"
+	cur=$(git -C "$invoke_dir" rev-parse --abbrev-ref HEAD)
+	gbb_feature_parse "$cur" || usage_error "no FEATURE-BRANCH given, and this worktree is on '$cur', which is not a feature branch"
+	args=("$cur")
+fi
+
+typeset -A seen_arg
+for b in "${args[@]}"; do
+	(( ${+seen_arg[$b]} )) && usage_error "Branch '$b' is given more than once"
+	seen_arg[$b]=1
+done
+
+if gbb_has_glob "${args[@]}"; then
+	gbb_expand_branches "${args[@]}" || exit 1
+	args=("${reply[@]}")
+fi
+
+typeset -A seen_base
+for f in "${args[@]}"; do
+	gbb_feature_parse "$f" || usage_error "'$f' is not a feature branch name (use the full name, for example feature/7.0.x/$f)"
+	b="${reply[1]}"
+	if (( ${+seen_base[$b]} )); then
+		usage_error "$f and ${feat_of[$b]} are both feature branches of $b"
+	fi
+	seen_base[$b]=1
+	feat_of[$b]="$f"
+	features+=("$f")
+	all_branches+=("$b")
+done
+
+build_worktree_map
+validate_local
+fail_if_problems
+
+if (( undo )); then
+	plan_undo
+	fail_if_problems
+	print_undo_plan
+	typeset -a undo_todo
+	for b in "${all_branches[@]}"; do [[ "${u_state[$b]}" == restore ]] && undo_todo+=("$b"); done
+	if [[ ${#undo_todo[@]} -eq 0 ]]; then echo "Nothing to undo."; exit 0; fi
+	if (( dry_run )); then echo "Dry run, nothing was undone."; exit 0; fi
+	for b in "${undo_todo[@]}"; do
+		if d=$(worktree_for_branch "$b"); then
+			echo "Restoring $b in $d"
+			git -C "$d" reset --hard --quiet "${u_old[$b]}" || { echo "Error: restore of $b failed" >&2; exit 1; }
+		else
+			echo "Restoring $b (not checked out, moving branch)"
+			git branch --force "$b" "${u_old[$b]}" > /dev/null || { echo "Error: restore of $b failed" >&2; exit 1; }
+		fi
+	done
+	echo ""
+	echo "Done. Restored ${#undo_todo[@]} branch(es), $(( ${#all_branches[@]} - ${#undo_todo[@]} )) skipped."
+	exit 0
+fi
+
+evaluate
+fail_if_problems
+print_plan
+
+typeset -a todo
+for b in "${all_branches[@]}"; do [[ "${b_state[$b]}" == reset ]] && todo+=("$b"); done
+if [[ ${#todo[@]} -eq 0 ]]; then echo "Everything is the same already, nothing to reset."; exit 0; fi
+if (( dry_run )); then echo "Dry run, nothing was reset."; exit 0; fi
+
+typeset -A discarded
+for b in "${todo[@]}"; do
+	f="${feat_of[$b]}"
+	(( b_lost[$b] > 0 )) && discarded[$b]="${(j:, :)${(f)$(git rev-list --abbrev-commit "refs/heads/$f..refs/heads/$b")}}"
+	if d=$(worktree_for_branch "$b"); then
+		echo "Resetting $b in $d"
+		git -C "$d" reset --hard --quiet "refs/heads/$f" || { echo "Error: reset of $b failed" >&2; exit 1; }
+	elif d=$(worktree_for_branch "$f"); then
+		echo "Resetting $b in $d (switching back from $f)"
+		git -C "$d" switch --quiet "$b" || { echo "Error: switch to $b failed in $d" >&2; exit 1; }
+		git -C "$d" reset --hard --quiet "refs/heads/$f" || { echo "Error: reset of $b failed" >&2; exit 1; }
+	else
+		echo "Resetting $b (not checked out, moving branch)"
+		git branch --force "$b" "refs/heads/$f" > /dev/null || { echo "Error: reset of $b failed" >&2; exit 1; }
+	fi
+done
+
+echo ""
+echo "Done. Reset ${#todo[@]} branch(es), $(( ${#all_branches[@]} - ${#todo[@]} )) already the same."
+if (( ${#discarded} )); then
+	echo "Discarded commits (recover with 'git branch <name> <sha>', or run again with --undo):"
+	for b in "${todo[@]}"; do
+		(( ${+discarded[$b]} )) && printf "  %s  %s\n" "$b" "${discarded[$b]}"
+	done
+fi
+echo "Undo: gbbrtf --undo ${(j: :)features[@]}"

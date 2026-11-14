@@ -2,7 +2,7 @@
 
 _gh-prs-features() {
 	local -a features
-	features=(${(u)${${(f)"$(git for-each-ref --format='%(refname:short)' refs/heads/feature 2>/dev/null)"}##*/}})
+	features=(${(u)${${(M)${(f)"$(git for-each-ref --format='%(refname:short)' refs/heads/feature refs/heads/embargoed 2>/dev/null)"}:#(feature/*|embargoed/*/feature/*)}##*/}})
 	_wanted features expl 'feature' compadd -a features
 }
 
@@ -12,6 +12,7 @@ _gh-prs() {
 		subcmds=(
 			'create:push the feature branches and create or update their pull requests'
 			'view:show the pull requests of a feature'
+			'close:close the open pull requests of the feature branches that match a glob'
 			'checks:show the checks of the pull requests of a feature, optionally watching them'
 		)
 		_describe -t commands 'gh-prs command' subcmds
@@ -38,7 +39,7 @@ _gh-prs() {
 		'--fail-fast[checks: exit watch mode on the first failure]' \
 		'--required[checks: only the required checks]' \
 		'(-h --help)'{-h,--help}'[show this help message]' \
-		'1:command:(create view checks)' \
+		'1:command:(create view checks close)' \
 		'2::feature:_gh-prs-features'
 }
 

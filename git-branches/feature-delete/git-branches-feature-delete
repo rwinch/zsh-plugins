@@ -1,0 +1,251 @@
+#!/bin/zsh
+
+source "${0:A:h:h}/lib/gbb-names.zsh"
+
+# ---- options ----
+dry_run=0                # --dry-run
+do_local=0               # --local
+do_remote=0              # --remote
+force=0                  # --force
+typeset -a args
+typeset -a wt_branches wt_paths
+typeset -a names         # feature branches found (local and/or remote), in order
+typeset -A in_local      # name -> 1 when the local branch exists
+typeset -A on_remotes    # name -> remotes (space separated) that have it
+typeset -a skipped problems
+nl=$'\n'
+
+usage() {
+	cat <<EOT
+Usage: git-branches-feature-delete [OPTIONS] FEATURE-BRANCH-OR-GLOB [...]
+
+Delete feature branches (feature/<branch>/<name>, or for embargoed branches
+embargoed/<role>/feature/<generation>/<name>). By default only the local
+branches are deleted. Deleting remote branches is risky, so it has to be asked
+for: --remote deletes the remote branches (on every remote that has a branch
+with that name), and --local --remote deletes both.
+
+Everything is checked before anything is deleted, and all problems are reported
+together:
+  - a branch checked out in a worktree is not deleted (switch first with
+    git-branches-feature-switch --back)
+  - a branch that is not merged into its real branch needs --force
+  - a remote branch with an open pull request is not deleted (gh pr list)
+A branch that does not exist where it would be deleted is skipped and listed. It is
+an error only when nothing matches at all. Remote branches are known as of the
+last fetch (nothing is fetched).
+
+OPTIONS:
+  --local, -l          Delete the local branches (the default without --remote)
+  --remote, -r         Delete the remote branches (without --local: only those)
+  --force, -f          Delete branches that are not merged into their real branch
+  --dry-run, -n        Validate and print the plan. Nothing is deleted.
+  --help, -h           Display this help message
+
+A branch can have wildcards (* ? [...]), quoted so that the shell leaves them
+alone: 'feature/*/bug1'. They match the feature branch names (* also matches /).
+
+EXAMPLES:
+  git-branches-feature-delete 'feature/*/bug1'
+  git-branches-feature-delete --dry-run --local --remote 'feature/*/bug1'
+  git-branches-feature-delete --remote feature/7.0.x/bug1
+
+EOT
+}
+
+usage_error() {
+	echo "Error: $1" >&2
+	echo "Run 'git-branches-feature-delete --help' for usage." >&2
+	exit 1
+}
+
+problem() { problems+=("$1") }
+
+build_worktree_map() {
+	local line wpath=""
+	wt_branches=(); wt_paths=()
+	while IFS= read -r line; do
+		case "$line" in
+			"worktree "*) wpath="${line#worktree }" ;;
+			"branch "*) wt_branches+=("${${line#branch }#refs/heads/}"); wt_paths+=("$wpath") ;;
+		esac
+	done < <(git worktree list --porcelain)
+}
+
+# Prints "owner/repo" for a GitHub url, nothing otherwise.
+github_repo() {
+	local u=${1%.git}
+	[[ $u == *github.com[:/]* ]] || return 1
+	print -r -- "${u##*github.com[:/]}"
+}
+
+while (( $# )); do
+	case $1 in
+		--dry-run|-n) dry_run=1; shift ;;
+		--local|-l) do_local=1; shift ;;
+		--remote|-r) do_remote=1; shift ;;
+		--force|-f) force=1; shift ;;
+		--help|-h) usage; exit 0 ;;
+		-*) usage_error "Unknown option: $1" ;;
+		*) args+=("$1"); shift ;;
+	esac
+done
+
+(( ${#args[@]} )) || usage_error "At least one feature branch is required"
+(( do_local || do_remote )) || do_local=1
+
+git rev-parse --git-dir > /dev/null 2>&1 || { echo "Error: Not in a git repository" >&2; exit 1 }
+
+# ---- every feature branch that exists: local, and on the remotes ----
+typeset -a locals
+typeset -A remote_has    # "remote name" -> 1
+typeset -a remotes_list
+remotes_list=(${(f)"$(git remote)"})
+locals=(${(f)"$(git for-each-ref --format='%(refname)' refs/heads)"})
+locals=(${locals#refs/heads/})
+typeset -a known         # every feature branch name, local or remote
+for b in $locals; do
+	gbb_feature_parse "$b" || continue
+	known+=("$b"); in_local[$b]=1
+done
+for r in $remotes_list; do
+	for ref in ${(f)"$(git for-each-ref --format='%(refname)' refs/remotes/$r)"}; do
+		b=${ref#refs/remotes/$r/}
+		[[ $b == HEAD ]] && continue
+		gbb_feature_parse "$b" || continue
+		(( ${known[(Ie)$b]} )) || known+=("$b")
+		remote_has["$r $b"]=1
+		on_remotes[$b]="${on_remotes[$b]:+${on_remotes[$b]} }$r"
+	done
+done
+known=(${(o)known})
+
+# ---- match the arguments ----
+for a in "${args[@]}"; do
+	if gbb_has_glob "$a"; then
+		hit=0
+		for b in $known; do
+			[[ $b == ${~a} ]] || continue
+			hit=1
+			(( ${names[(Ie)$b]} )) || names+=("$b")
+		done
+		(( hit )) || skipped+=("$a (no match)")
+	else
+		if ! gbb_feature_parse "$a"; then
+			problem "$a: not a feature branch name (feature/<branch>/<name> or embargoed/<role>/feature/<generation>/<name>)"
+			continue
+		fi
+		(( ${known[(Ie)$a]} )) || { skipped+=("$a"); continue }
+		(( ${names[(Ie)$a]} )) || names+=("$a")
+	fi
+done
+
+# keep what exists in the scope that is asked for
+typeset -a todo
+for b in $names; do
+	has=0
+	(( do_local && ${+in_local[$b]} )) && has=1
+	(( do_remote && ${+on_remotes[$b]} )) && has=1
+	if (( has )); then todo+=("$b"); else skipped+=("$b"); fi
+done
+
+if (( ${#todo[@]} == 0 && ${#problems[@]} == 0 )); then
+	echo "Error: no feature branch matches" >&2
+	(( ${#skipped[@]} )) && echo "Skipped, not found: ${(j:, :)skipped}" >&2
+	exit 1
+fi
+
+# ---- checks ----
+build_worktree_map
+typeset -A where_of status_of     # name -> "merged into X" | "NOT merged into X" | "base X not found"
+for b in $todo; do
+	gbb_feature_parse "$b"; base=${reply[1]}
+	where=()
+	(( do_local && ${+in_local[$b]} )) && where+=(local)
+	if (( do_remote )); then
+		for r in ${=on_remotes[$b]}; do where+=("$r/$b"); done
+	fi
+	# merged into its real branch?
+	if git show-ref --verify --quiet "refs/heads/$base"; then
+		tip=""
+		if (( ${+in_local[$b]} )); then tip="refs/heads/$b"; else rs=(${=on_remotes[$b]}); tip="refs/remotes/${rs[1]}/$b"; fi
+		if git merge-base --is-ancestor "$tip" "refs/heads/$base"; then
+			status_of[$b]="merged into $base"
+		else
+			status_of[$b]="NOT merged (--force)"
+			(( force )) || problem "$b: not merged into $base, use --force"
+		fi
+	else
+		status_of[$b]="$base not found"
+		(( force )) || problem "$b: $base does not exist locally, so merging cannot be checked, use --force"
+	fi
+	# checked out?
+	if (( do_local && ${+in_local[$b]} )); then
+		for (( i = 1; i <= ${#wt_branches[@]}; i++ )); do
+			[[ ${wt_branches[$i]} == $b ]] && problem "$b: checked out in ${wt_paths[$i]}, run gbbfs --back first"
+		done
+	fi
+	# open pull requests block the remote branch
+	if (( do_remote )); then
+		for r in ${=on_remotes[$b]}; do
+			if (( ! ${+commands[gh]} )); then
+				problem "$r/$b: gh is not installed, so open pull requests cannot be checked"
+				continue
+			fi
+			url=$(git remote get-url "$r")
+			repo_args=()
+			if repo=$(github_repo "$url"); then repo_args=(-R "$repo"); fi
+			if ! prs=$(gh pr list "${repo_args[@]}" --head "$b" --state open --json number --jq '.[].number' 2>&1); then
+				problem "$r/$b: could not list pull requests: ${prs[1,200]}"
+			elif [[ -n $prs ]]; then
+				problem "$r/$b: open PR ${${(f)prs}/#/#} blocks remote deletion"
+			fi
+		done
+	fi
+	where_of[$b]="${(j:, :)where}"
+done
+
+if (( ${#problems[@]} )); then
+	echo "Error: ${#problems[@]} problem(s) found. Nothing was deleted:" >&2
+	for p in "${problems[@]}"; do
+		first=1
+		for l in "${(@f)p}"; do
+			if (( first )); then echo "  - $l" >&2; first=0; else echo "      $l" >&2; fi
+		done
+	done
+	(( ${#skipped[@]} )) && echo "Skipped, not found: ${(j:, :)skipped}" >&2
+	exit 1
+fi
+
+# ---- plan ----
+w=0 ww=0
+for b in $todo; do
+	(( ${#b} > w )) && w=${#b}
+	(( ${#where_of[$b]} > ww )) && ww=${#where_of[$b]}
+done
+echo "Plan:"
+for b in $todo; do
+	printf '  %-*s  %-*s   %s\n' $w "$b" $ww "${where_of[$b]}" "${status_of[$b]}"
+done
+(( ${#skipped[@]} )) && echo "Skipped, not found: ${(j:, :)skipped}"
+
+if (( dry_run )); then
+	echo "Dry run, nothing was deleted."
+	exit 0
+fi
+
+# ---- delete ----
+nl_count=0 nr_count=0 failed=0
+for b in $todo; do
+	if (( do_local && ${+in_local[$b]} )); then
+		if git branch -D "$b" > /dev/null; then (( nl_count++ )); else echo "Error: could not delete local $b" >&2; failed=1; fi
+	fi
+	if (( do_remote )); then
+		for r in ${=on_remotes[$b]}; do
+			if git push --quiet "$r" --delete "$b"; then (( nr_count++ )); else echo "Error: could not delete $r/$b" >&2; failed=1; fi
+		done
+	fi
+done
+echo "Done. Deleted $nl_count local and $nr_count remote branch(es)."
+(( failed )) && exit 1
+exit 0

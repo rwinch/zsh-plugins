@@ -1,0 +1,17 @@
+#compdef git-branches-feature-delete gbbfd
+
+# Complete local feature branch names
+_zp_feature_branches() {
+	local -a branches
+	branches=(${(f)"$(git for-each-ref --format='%(refname:short)' refs/heads 2>/dev/null)"})
+	branches=(${(M)branches:#(feature/*|embargoed/*/feature/*)})
+	_wanted branches expl 'feature branch' compadd -a branches
+}
+
+_arguments -s \
+	'(-n --dry-run)'{-n,--dry-run}'[validate and print the plan, change nothing]' \
+	'(-l --local)'{-l,--local}'[delete the local branches (the default without --remote)]' \
+	'(-r --remote)'{-r,--remote}'[delete the remote branches (without --local: only those)]' \
+	'(-f --force)'{-f,--force}'[delete branches that are not merged into their real branch]' \
+	'(-h --help)'{-h,--help}'[show help message]' \
+	'*:feature branch:_zp_feature_branches'

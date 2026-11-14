@@ -1,0 +1,73 @@
+= git-branches-feature-switch
+
+A zsh plugin that switches the worktrees of your branches to feature branches and back, so that a change can be made on feature branches and merged forward with link:../merge-forward[git-branches-merge-forward] `--feature`.
+
+== Features
+
+* Feature branch names tell the branch they belong to: `feature/<branch>/<name>` (`feature/7.0.x/bug1`) and `embargoed/<role>/feature/<generation>/<name>` for embargoed branches (`embargoed/active/feature/7.0.x/bug1`)
+* The worktree that has the real branch checked out is the one that is switched, so every worktree stays where it is
+* `--create` creates missing feature branches from the upstream of the real branch (as of the last fetch), without an upstream of their own. `--create --local` creates them from the local branch (to rescue work started on the real branch, then reset the real branch with `gbbrtu`)
+* `--back` switches the worktrees back to the real branches (the feature branches are kept)
+* Everything is checked first and all problems are reported together: every worktree is clean (untracked files count), the real branches are checked out somewhere, and each feature branch exists (or is created) and is not checked out in another worktree
+* A branch can be a wildcard, for example `gbbfs 'feature/*/bug1'`. It matches local branch names (`*` also matches `/`), and a wildcard that matches no branch is an error
+* `--dry-run` prints the plan and changes nothing. Nothing is pushed
+
+== Installation
+
+[source,bash]
+----
+antigen bundle rwinch/zsh-plugins git-branches/feature-switch
+----
+
+The plugin defines the alias `gbbfs` for `git-branches-feature-switch`. See link:../README.adoc#aliases[the group README] for how the `gbb` prefix avoids alias collisions.
+
+== Usage
+
+[source,bash]
+----
+git branches-feature-switch [OPTIONS] FEATURE-BRANCH-OR-GLOB [...]
+git branches-feature-switch --back [OPTIONS] [BRANCH-OR-GLOB ...]
+----
+
+|===
+|Option |Description
+
+|`--create`, `-c`
+|Create feature branches that do not exist (needs the full name, not a glob).
+
+|`--local`, `-l`
+|With `--create`: create them from the local branch instead of its upstream.
+
+|`--back`, `-b`
+|Switch back to the real branches. The arguments are real branches or globs. Without arguments every worktree that is on a feature branch is switched back.
+
+|`--dry-run`, `-n`
+|Print the plan. Nothing is changed.
+
+|`--help`, `-h`
+|Show help.
+|===
+
+== Examples
+
+[source,bash]
+----
+gbbfs -c feature/7.0.x/bug1 feature/main/bug1     # new feature branches, switch the worktrees
+gbbfs 'feature/*/bug1'                             # switch to feature branches that exist
+gbbfs -c --local feature/7.0.x/bug1                # started work on 7.0.x by mistake
+gbbfs --back                                       # every worktree back to its real branch
+----
+
+----
+Plan:
+  /w/wt-7.0.x  7.0.x -> feature/7.0.x/bug1   create from oss/7.0.x
+  /w/wt-main   main  -> feature/main/bug1    create from oss/main
+Done. Switched 2 worktrees.
+----
+
+== Tests
+
+[source,bash]
+----
+zsh test/test.sh [name-filter]
+----

@@ -1,0 +1,65 @@
+= git-branches-reset-to-feature
+
+A zsh plugin that hard resets real branches to their feature branches, across git worktrees. It is for work that was done on a feature branch (`feature/<branch>/<name>`, `embargoed/<role>/feature/<generation>/<name>`) and now belongs on the real branch.
+
+== Features
+
+* `gbbrtf feature/7.0.x/bug1` resets `7.0.x` to `feature/7.0.x/bug1`. The arguments are full feature branch names or quoted wildcards (`'feature/*/bug1'`, `*` also matches `/`). A bare name such as `bug1` is an error
+* Without arguments the feature branch checked out in the current worktree is used
+* `gbbrtfa NAME` does it for every branch (lts, OSS, frozen and active, see `gbbrtua`), `--start BRANCH` leaves out the branches before BRANCH. Every feature branch must exist
+* The real branch is reset in the worktree where it is checked out. When only the feature branch is checked out (see `gbbfs`), that worktree is switched back to the real branch. Otherwise the branch is moved with `git branch -f`
+* The feature branches are kept
+* Refuses when the real branch has commits that the feature branch lacks, unless `--force` (the SHAs of the discarded commits are printed)
+* Everything is validated first and all problems are reported together: feature and real branches exist, worktrees are clean (untracked files count)
+* `--dry-run` validates and prints the plan, and changes nothing
+* `--undo` moves every real branch back to where it was before its most recent reset by this command, found in the branch reflog. A branch that has moved since is a problem unless `--force-undo` is used. Worktrees are not switched back to the feature branches. The feature branch arguments are required with `--undo`
+* Nothing is pushed
+
+== Installation
+
+[source,bash]
+----
+antigen bundle rwinch/zsh-plugins git-branches/reset-to-feature
+----
+
+The plugin defines the alias `gbbrtf` for `git-branches-reset-to-feature` and the function `gbbrtfa`.
+
+== Usage
+
+[source,bash]
+----
+gbbrtf [OPTIONS] [FEATURE-BRANCH ...]
+gbbrtfa [OPTIONS] [--start BRANCH] NAME
+----
+
+=== Options
+
+[cols="2,1,5"]
+|===
+| Option | Short | Description
+
+| `--dry-run` | `-n` | Validate and print what would happen. Nothing is changed.
+| `--force` | `-F` | Reset even when the real branch has commits that are not in the feature branch.
+| `--undo` | `-u` | Move every real branch back to where it was before its most recent reset.
+| `--force-undo` | | Like `--undo`, also for branches that have moved since the reset.
+| `--start BRANCH` | | `gbbrtfa` only: leave out the branches before BRANCH (inclusive).
+| `--help` | `-h` | Display the help message.
+|===
+
+== Examples
+
+[source,bash]
+----
+gbbrtf feature/7.0.x/bug1
+gbbrtf 'feature/*/bug1' 'embargoed/*/feature/*/bug1'
+gbbrtfa bug1
+gbbrtfa --start 7.1.x bug1
+gbbrtf --undo feature/7.0.x/bug1
+----
+
+== Tests
+
+[source,bash]
+----
+zsh test/test.sh [name-filter]
+----

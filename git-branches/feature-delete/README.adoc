@@ -1,0 +1,73 @@
+= git-branches-feature-delete
+
+A zsh plugin that deletes feature branches (see link:../feature-switch[git-branches-feature-switch] for the naming), locally and, only when asked, on the remotes.
+
+== Features
+
+* Deletes local feature branches by default. Deleting remote branches is risky, so it needs `--remote`, and `--local --remote` deletes both
+* Remote branches are found by name: every remote that has a branch with that name (as of the last fetch)
+* Everything is checked first and all problems are reported together, nothing is deleted when there is one:
+** a branch checked out in a worktree (switch first with `gbbfs --back`)
+** a branch that is not merged into its real branch (needs `--force`)
+** a remote branch with an open pull request (`gh pr list`). Local deletion does not look at pull requests
+* A branch that does not exist where it would be deleted is skipped and listed. It is an error only when nothing matches
+* A branch can be a wildcard, for example `gbbfd 'feature/*/bug1'`
+* `--dry-run` prints the plan and deletes nothing
+
+== Installation
+
+[source,bash]
+----
+antigen bundle rwinch/zsh-plugins git-branches/feature-delete
+----
+
+The plugin defines the alias `gbbfd` for `git-branches-feature-delete`. It needs `gh` only for `--remote`.
+
+== Usage
+
+[source,bash]
+----
+git branches-feature-delete [OPTIONS] FEATURE-BRANCH-OR-GLOB [...]
+----
+
+|===
+|Option |Description
+
+|`--local`, `-l`
+|Delete the local branches (the default without `--remote`).
+
+|`--remote`, `-r`
+|Delete the remote branches. Without `--local` only those.
+
+|`--force`, `-f`
+|Delete branches that are not merged into their real branch.
+
+|`--dry-run`, `-n`
+|Print the plan. Nothing is deleted.
+
+|`--help`, `-h`
+|Show help.
+|===
+
+== Examples
+
+[source,bash]
+----
+gbbfd 'feature/*/bug1'                      # local branches
+gbbfd --dry-run --local --remote 'feature/*/bug1'
+gbbfd --remote feature/7.0.x/bug1           # only the remote branches
+----
+
+----
+Plan:
+  feature/7.0.x/bug1  local, fork/feature/7.0.x/bug1   merged into 7.0.x
+  feature/main/bug1   local                            NOT merged (--force)
+Skipped, not found: feature/7.1.x/bug1
+----
+
+== Tests
+
+[source,bash]
+----
+zsh test/test.sh [name-filter]
+----

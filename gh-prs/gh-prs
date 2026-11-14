@@ -51,12 +51,13 @@ usage() {
 	cat <<'USAGE'
 Usage: gh-prs create [OPTIONS] [FEATURE]
        gh-prs view [--web | --json] [FEATURE]
+       gh-prs close [--dry-run] [GLOB]
        gh-prs checks [--watch [--interval SECONDS] [--fail-fast]] [--required] [--web | --json] [FEATURE]
 
-Push the feature branches feature/<branch>/FEATURE (made by git-branches-merge-forward
---feature) and open one pull request for each, or update the ones that are already open.
+Push the feature branches feature/<branch>/FEATURE and embargoed/<role>/feature/<generation>/FEATURE
+(made with gbbfs -c, merged with git-branches-merge-forward --feature) and open one pull request for each, or update the ones that are already open.
 Run it again after changing options or the branches to update the pull requests.
-FEATURE defaults to the name of the current branch (feature/<branch>/<name>).
+FEATURE defaults to the name of the current branch (a feature branch).
 
 The pull requests are listed by group (embargoed lts, OSS, embargoed frozen, embargoed active),
 oldest branch first inside a group. The first one is the original change, the
@@ -109,6 +110,13 @@ CHECKS:
   A pull request without checks stops the command with gh's message ('no checks reported on
   the ... branch'). Merged and closed pull requests are skipped with a note.
 
+CLOSE:
+  gh-prs close GLOB closes the pull requests of the local feature branches that match GLOB (a
+  branch glob such as 'feature/*/bug1'; the branches must follow the feature branch naming).
+  Without GLOB it takes every feature branch with the name of the current branch. All of the
+  pull requests must be open (or draft): when one is not, or a branch has none, nothing is
+  closed. --dry-run lists them and closes nothing.
+
 OPTIONS:
   --title TEXT          Title of every original change (the forward merge titles follow from it)
   --body TEXT           Body of the first PR
@@ -128,6 +136,7 @@ OPTIONS:
 
 EXAMPLES:
   gh-prs view
+  gh-prs close 'feature/*/bug1'
   gh-prs checks --watch
   gh-prs create --dry-run
   gh-prs create
@@ -210,6 +219,34 @@ resolve_repos() {
 	elif [[ -n "$oss_repo" ]]; then
 		commercial_repo="${oss_repo}-commercial"; commercial_source="oss repository + -commercial"
 	fi
+}
+
+# The feature branch naming (a copy of gbb_feature_parse in git-branches/lib/gbb-names.zsh):
+#   feature/<branch>/<name>                        for 7.1.x, main, ...
+#   embargoed/<role>/feature/<generation>/<name>   for embargoed/<role>/<generation>
+# twin_parse BRANCH sets reply to (BASE NAME) and fails when BRANCH is not a feature branch.
+twin_parse() {
+	local b="$1"
+	local -a p
+	p=(${(s:/:)b})
+	reply=()
+	if [[ "$b" == feature/*/* && ${#p} -eq 3 ]]; then
+		reply=("${p[2]}" "${p[3]}")
+	elif [[ "$b" == embargoed/*/feature/*/* && ${#p} -eq 5 && "${p[3]}" == feature ]]; then
+		reply=("embargoed/${p[2]}/${p[4]}" "${p[5]}")
+	else
+		return 1
+	fi
+}
+
+twin_base() { twin_parse "$1" && print -r -- "${reply[1]}" }
+
+# All local feature branches (the ones that follow the naming).
+all_twins() {
+	local b
+	for b in "${(@f)$(git for-each-ref --format='%(refname:short)' refs/heads/feature/ refs/heads/embargoed/)}"; do
+		twin_parse "$b" && print -r -- "$b"
+	done
 }
 
 is_embargoed_branch() {
@@ -397,9 +434,9 @@ while [[ $# -gt 0 ]]; do
 	esac
 done
 
-[[ -n "$subcommand" ]] || usage_error "A command is required (create, view or checks)"
-[[ "$subcommand" == create || "$subcommand" == view || "$subcommand" == checks ]] || usage_error "Unknown command: $subcommand (create, view or checks)"
-if [[ "$subcommand" == view || "$subcommand" == checks ]]; then
+[[ -n "$subcommand" ]] || usage_error "A command is required (create, view, checks or close)"
+[[ "$subcommand" == create || "$subcommand" == view || "$subcommand" == checks || "$subcommand" == close ]] || usage_error "Unknown command: $subcommand (create, view, checks or close)"
+if [[ "$subcommand" == view || "$subcommand" == checks || "$subcommand" == close ]]; then
 	problem_tail=":"
 elif (( web || json )); then
 	usage_error "--web and --json only apply to view and checks"
@@ -428,23 +465,25 @@ command -v gh >/dev/null 2>&1 || { echo "Error: the gh CLI is not installed" >&2
 git rev-parse --git-dir > /dev/null 2>&1 || { echo "Error: Not in a git repository" >&2; exit 1; }
 
 # ---------------------------------------------------------------------------
-# The feature branches
+# The feature branches (not for close: it takes a glob of the branches)
 # ---------------------------------------------------------------------------
+if [[ "$subcommand" != close ]]; then
 if [[ -z "$feature" ]]; then
 	current=$(git branch --show-current 2>/dev/null)
-	if [[ "$current" == feature/*/* ]]; then
-		feature="${current##*/}"
+	if twin_parse "$current"; then
+		feature="${reply[2]}"
 	else
-		usage_error "No FEATURE given and the current branch '${current:-(detached)}' is not a feature/<branch>/<name> branch"
+		usage_error "No FEATURE given and the current branch '${current:-(detached)}' is not a feature branch (feature/<branch>/<name> or embargoed/<role>/feature/<generation>/<name>)"
 	fi
 fi
 [[ "$feature" != */* ]] || usage_error "The FEATURE name must not contain '/' (got '$feature')"
 
 typeset -a found_branches
-for b in "${(@f)$(git for-each-ref --format='%(refname:short)' refs/heads/feature/)}"; do
-	[[ "$b" == feature/*/$feature ]] && found_branches+=("$b")
+for b in "${(@f)$(all_twins)}"; do
+	twin_parse "$b"
+	[[ "${reply[2]}" == "$feature" ]] && found_branches+=("$b")
 done
-(( ${#found_branches} )) || { echo "Error: no branches named feature/<branch>/$feature" >&2; exit 1; }
+(( ${#found_branches} )) || { echo "Error: no feature branches named $feature (feature/<branch>/$feature, embargoed/<role>/feature/<generation>/$feature)" >&2; exit 1; }
 
 # oldest first: the more feature branches contain a branch, the earlier it comes
 typeset -a ranked
@@ -456,7 +495,7 @@ for b in "${found_branches[@]}"; do
 	done
 	# a branch that is the same commit as another one (nothing of its own) is ordered by its role:
 	# OSS, then frozen, then active
-	case "${${b#feature/}%/$feature}" in
+	case "$(twin_base "$b")" in
 		embargoed/frozen/*) rank=1 ;;
 		embargoed/active/*) rank=2 ;;
 		*) rank=0 ;;
@@ -475,7 +514,7 @@ typeset -a grouped
 gi=0
 for b in "${chain[@]}"; do
 	(( gi++ ))
-	case "${${b#feature/}%/$feature}" in
+	case "$(twin_base "$b")" in
 		embargoed/lts/*) g=0 ;;
 		embargoed/frozen/*) g=2 ;;
 		embargoed/active/*) g=3 ;;
@@ -511,6 +550,7 @@ for (( i = 1; i <= ${#twins}; i++ )); do
 	done
 	(( best )) && pr_parent[$i]=$best
 done
+fi
 
 
 # ---------------------------------------------------------------------------
@@ -555,7 +595,7 @@ view_prs() {
 	i=0
 	for b in "${twins[@]}"; do
 		(( i++ ))
-		base="${${b#feature/}%/$feature}"
+		base="$(twin_base "$b")"
 		if is_embargoed_branch "$base"; then repo="$commercial_repo"; else repo="$oss_repo"; fi
 		if [[ -z "$repo" ]]; then
 			problem "$b: could not determine the repository (use --oss-repo or --commercial-repo)"
@@ -657,7 +697,7 @@ checks_prs() {
 
 	i=0
 	for b in "${twins[@]}"; do
-		base="${${b#feature/}%/$feature}"
+		base="$(twin_base "$b")"
 		if is_embargoed_branch "$base"; then repo="$commercial_repo"; else repo="$oss_repo"; fi
 		if [[ -z "$repo" ]]; then
 			problem "$b: could not determine the repository (use --oss-repo or --commercial-repo)"
@@ -815,6 +855,87 @@ login=$(gh api user --jq .login 2>/dev/null)
 [[ -n "$login" ]] || problem "could not get your GitHub login from 'gh api user' (is gh authenticated? gh auth login)"
 [[ -n "$login" ]] && remote_exists "$login" && fork_remote="$login"
 
+# ---------------------------------------------------------------------------
+# close
+# ---------------------------------------------------------------------------
+# Closes the pull requests of the feature branches that match GLOB (default: every feature
+# branch with the name of the current branch). Nothing is closed unless all of them are open.
+close_prs() {
+	local glob="$feature" b base repo name current i
+	local -a matched nums repos rows f
+	typeset -g view_state
+
+	if [[ -z "$glob" ]]; then
+		current=$(git branch --show-current 2>/dev/null)
+		twin_parse "$current" || usage_error "No GLOB given and the current branch '${current:-(detached)}' is not a feature branch"
+		name="${reply[2]}"
+		for b in "${(@f)$(all_twins)}"; do
+			twin_parse "$b"
+			[[ "${reply[2]}" == "$name" ]] && matched+=("$b")
+		done
+	else
+		for b in "${(@f)$(git for-each-ref --format='%(refname:short)' refs/heads)}"; do
+			[[ "$b" == ${~glob} ]] || continue
+			if twin_parse "$b"; then
+				matched+=("$b")
+			else
+				problem "$b: not a feature branch (feature/<branch>/<name> or embargoed/<role>/feature/<generation>/<name>)"
+			fi
+		done
+	fi
+	fail_if_problems
+	(( ${#matched} )) || { echo "Error: '${glob:-$name}' matches no feature branch" >&2; exit 1; }
+
+	for b in "${matched[@]}"; do
+		base="$(twin_base "$b")"
+		if is_embargoed_branch "$base"; then repo="$commercial_repo"; else repo="$oss_repo"; fi
+		if [[ -z "$repo" ]]; then
+			problem "$b: could not determine the repository (use --oss-repo or --commercial-repo)"
+			continue
+		fi
+		if ! view_lookup "$repo" "$b" "$base"; then
+			problem "$b: could not look up the pull requests of $repo (gh pr list failed)"
+			continue
+		fi
+		if [[ -z "$view_row" ]]; then
+			problem "$b: there is no pull request for the branch"
+			continue
+		fi
+		f=("${(@ps:\t:)view_row}")
+		if [[ "${f[2]}" != (open|draft) ]]; then
+			problem "#${f[1]} $b is ${f[2]}, not open"
+			continue
+		fi
+		nums+=("${f[1]}"); repos+=("$repo"); rows+=("$b")
+	done
+	fail_if_problems
+
+	echo "Pull requests to close:"
+	for (( i = 1; i <= ${#nums}; i++ )); do
+		echo "  ${repos[$i]}#${nums[$i]}  ${rows[$i]}  open"
+	done
+	if (( dry_run )); then
+		echo ""
+		echo "Dry run: nothing was closed."
+		return 0
+	fi
+	for (( i = 1; i <= ${#nums}; i++ )); do
+		if ! gh pr close "${nums[$i]}" -R "${repos[$i]}" > /dev/null 2>&1; then
+			echo "Error: closing ${repos[$i]}#${nums[$i]} failed. Closed so far: $(( i - 1 ))." >&2
+			exit 1
+		fi
+	done
+	echo "Closed ${#nums} pull request(s)."
+}
+
+if [[ "$subcommand" == close ]]; then
+	problems=()
+	[[ -n "$login" ]] || problem "could not get your GitHub login from 'gh api user' (is gh authenticated? gh auth login)"
+	fail_if_problems
+	close_prs
+	exit $?
+fi
+
 if [[ "$subcommand" == view ]]; then
 	problems=()
 	[[ -n "$login" ]] || problem "could not get your GitHub login from 'gh api user' (is gh authenticated? gh auth login)"
@@ -833,7 +954,7 @@ fi
 
 need_oss=0; need_commercial=0
 for b in "${twins[@]}"; do
-	base="${${b#feature/}%/$feature}"
+	base="$(twin_base "$b")"
 	if is_embargoed_branch "$base"; then need_commercial=1; else need_oss=1; fi
 done
 if (( need_oss )) && [[ -z "$oss_repo" ]]; then
@@ -846,13 +967,13 @@ fi
 i=0
 for b in "${twins[@]}"; do
 	(( i++ ))
-	idx_of_base[${${b#feature/}%/$feature}]=$i
+	idx_of_base[$(twin_base "$b")]=$i
 done
 
 i=0
 for b in "${twins[@]}"; do
 	(( i++ ))
-	base="${${b#feature/}%/$feature}"
+	base="$(twin_base "$b")"
 	pr_branch[$i]="$b"
 	pr_base[$i]="$base"
 

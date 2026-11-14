@@ -1,0 +1,25 @@
+#compdef git-branches-reset-to-feature gbbrtf gbbrtfa
+
+_zp_branches() {
+	local -a branches
+	branches=(${(f)"$(git for-each-ref --format='%(refname:short)' refs/heads 2>/dev/null)"})
+	_wanted branches expl 'branch' compadd -a branches
+}
+
+local -a opts
+opts=(
+	'(-n --dry-run)'{-n,--dry-run}'[validate and print what would happen, change nothing]'
+	'(-F --force)'{-F,--force}'[reset even when the branch has commits the feature branch lacks]'
+	'(-u --undo --force-undo)'{-u,--undo}'[move each branch back to where it was before its last reset]'
+	'(-u --undo --force-undo)--force-undo[like --undo, also restoring branches that have moved since]'
+	'(-h --help)'{-h,--help}'[show help message]'
+)
+
+if [[ $service == gbbrtfa ]]; then
+	_arguments -s $opts \
+		'--start[leave out the branches before this one]:branch:_zp_branches' \
+		'1:feature name: '
+else
+	_arguments -s $opts \
+		'*:feature branch:_zp_branches'
+fi

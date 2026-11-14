@@ -1,10 +1,10 @@
 = gh-prs
 
-A zsh plugin that pushes the feature branches made by link:../git-branches/merge-forward[git-branches-merge-forward] `--feature` and opens one pull request for each, with the defaults of the Spring Security forward merges. Run it again to update the pull requests.
+A zsh plugin that pushes the feature branches made by feature branches (made with `gbbfs -c` and merged with link:../git-branches/merge-forward[git-branches-merge-forward] `--feature`) and opens one pull request for each, with the defaults of the Spring Security forward merges. Run it again to update the pull requests.
 
 == Features
 
-* `gh-prs create` pushes `feature/<branch>/FEATURE` for every branch and creates a pull request into `<branch>`, grouped as embargoed `lts`, OSS, embargoed `frozen` and embargoed `active`, oldest branch first inside a group (the original changes are created first, since the forward merges link to them)
+* `gh-prs create` pushes `feature/<branch>/FEATURE` (embargoed branches: `embargoed/<role>/feature/<generation>/FEATURE`) for every branch and creates a pull request into `<branch>`, grouped as embargoed `lts`, OSS, embargoed `frozen` and embargoed `active`, oldest branch first inside a group (the original changes are created first, since the forward merges link to them)
 * The first pull request is the change itself, the others are forward merges that link to it. A branch whose tip is not a merge commit (the change was applied by hand) is an original change too: its title and body are those of its commit (no `Merge`, no `status: forward-port`), and the forward merges after it link to it
 * OSS branches go to your fork (the remote named after your GitHub login) when it exists, otherwise to the `oss` remote. Embargoed branches *must* go to the `commercial` remote, and the command fails when it does not exist
 * Running it again updates the open pull requests (`gh pr edit`) instead of creating new ones
@@ -12,6 +12,7 @@ A zsh plugin that pushes the feature branches made by link:../git-branches/merge
 * Everything is validated before anything is pushed, and all problems are reported together
 * `--dry-run` prints the plan and changes nothing
 * `gh-prs checks [--watch]` runs `gh pr checks` for every pull request of the feature, with the same `--watch`, `--interval`, `--fail-fast` and `--required` options and exit codes
+* `gh-prs close [GLOB]` closes the open pull requests of the feature branches that match a branch glob (`gh-prs close 'feature/*/bug1'`). Every matched branch must follow the feature branch naming and have an open (or draft) pull request: when one does not, nothing is closed. Without a glob it takes every feature branch with the name of the current branch. `--dry-run` lists them.
 * `gh-prs view` shows the pull requests of the feature (state, checks, review, milestone, title and links) without changing anything
 
 == Installation
@@ -32,7 +33,7 @@ gh-prs view [--web | --json] [FEATURE]
 gh-prs checks [--watch] [OPTIONS] [FEATURE]
 ----
 
-`FEATURE` is the name in `feature/<branch>/FEATURE`. It defaults to the name of the branch you are on, so after `gbbmf --feature bug1 7.0.x 7.1.x main` run `gh-prs create` from any of the feature branches.
+`FEATURE` is the name in `feature/<branch>/FEATURE` or `embargoed/<role>/feature/<generation>/FEATURE`. It defaults to the name of the branch you are on, so after `gbbmf --feature bug1 7.0.x 7.1.x main` run `gh-prs create` from any of the feature branches.
 
 === View
 
@@ -52,7 +53,7 @@ Pull requests for feature 'bug1':
   #20101  open   7.0.x                   passed 12/12  approved  7.0.9      Fix CookieRequestCache parameters
   #20102  draft  main                    failed 1      -         7.2.0      Merge Fix CookieRequestCache parameters
   #950    open   embargoed/frozen/7.0.x  pending 8/12  -         -          Merge Fix CookieRequestCache parameters into embargoed/frozen/7.0.x
-  -       -      embargoed/active/7.0.x  not created   -         -          (branch feature/embargoed/active/7.0.x/bug1 not pushed)
+  -       -      embargoed/active/7.0.x  not created   -         -          (branch embargoed/active/feature/7.0.x/bug1 not pushed)
 
   https://github.com/spring-projects/spring-security/pull/20101
   ...
