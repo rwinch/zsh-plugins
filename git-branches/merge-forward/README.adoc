@@ -14,6 +14,7 @@ It never pushes. At the end it prints the exact `git push --atomic` commands.
 * `--embargoed` treats the arguments as OSS generations and also merges the `embargoed/frozen` and `embargoed/active` branches (down and across)
 * `--ours` records across hops with `git merge -s ours`, for branches that carry their own version or dependency updates
 * `--feature FEATURE` merges feature branches (`feature/7.0.x/FEATURE`, ...) instead of the branches themselves, so the real branches are never touched
+* Every merge commit is signed and has a `Signed-off-by` trailer, and its subject is `merge: <subject of the commit being merged forward>` (see <<merge-commits,Merge commits>>)
 * `--dry-run` validates and prints what would happen, and changes nothing
 * It never fetches or pulls: run link:../fetch[git-branches-fetch] and link:../pull[git-branches-pull] first
 * Everything is validated before anything changes, and all problems are reported together
@@ -63,6 +64,7 @@ git branches-merge-forward [OPTIONS] --feature FEATURE BRANCH1 BRANCH2 [BRANCH3 
 | `--feature FEATURE` | `-f` | Merge feature branches instead of the branches. `feature/<branch>/FEATURE` is created from every branch, and the chain is merged between them. See <<feature-branches,Feature branches>>.
 | `--force` | `-F` | With `--feature`: reuse feature branches that already exist (they are merged into as they are) instead of reporting them as problems. Missing ones are still created. `git rerere` is on for the merges. See <<force,Existing feature branches>>.
 | `--fork-remote REMOTE` | | With `--feature`: the remote the feature branches of non-embargoed branches are pushed to. Default: your GitHub login (from `gh api user`), the name `git-clone-convention` gives your fork.
+| `--message MESSAGE` | `-m` | The subject of every merge commit is `merge: MESSAGE` (`merge(ours): MESSAGE` for `--ours` hops). Required when the oldest branch brings in more than one commit. See <<merge-commits,Merge commits>>.
 | `--pause` | `-P` | After each merge, stop so that the result can be validated, and say which directory to do it in.
 | `--help` | `-h` | Display the help message.
 |===
@@ -78,6 +80,28 @@ Nothing changes until all of this passes. Problems are collected and reported to
 
 A missing upstream is reported with the command that sets it (`git branch --set-upstream-to=<remote>/<branch> <branch>`).
 Each branch is compared with its *own* upstream, so there is no `--remote` option.
+
+[[merge-commits]]
+== Merge commits
+
+Every merge commit is made with `git commit -s -S`, so it is signed and has a `Signed-off-by` trailer. Merges are created with `--no-commit` and then committed by the plugin, with `git rerere` on for all of them (a conflict that was resolved before is resolved again by itself). A fast-forward creates no commit, so there is nothing to sign.
+
+The subject comes from the commits that the oldest branch brings into the next branch:
+
+[%header,cols="3,5"]
+|===
+| Situation | Subject of every merge commit
+| One commit | `merge: <its subject>`, and `merge(ours): <its subject>` for `--ours` hops. A `merge: ` or `merge(ours): ` prefix it already has is dropped first, so the prefix never repeats.
+| More than one commit | `--message` is required: the run stops during validation (`Nothing was merged`) when it is missing, also with `--dry-run`.
+| `--message MESSAGE` | `merge: MESSAGE` (`merge(ours): MESSAGE`), also when there is only one commit.
+| No commit (the oldest branch brings nothing into the next one) | git's own message, and `merge(ours): <source> into <target>` for `--ours` hops.
+|===
+
+The count is taken once, for the oldest branch, before anything is merged, so a message is never asked for halfway through a run.
+
+When signing fails the merge is committed unsigned, with `Warning: could not sign the merge into <branch>, committed unsigned.`, and the run lists the unsigned commits at the end. Do not push them. Each merge contains the previous branch, so amending an unsigned merge would change every merge after it: fix signing and redo the run instead.
+
+A conflict you resolve yourself is committed by you. Use `git commit -s -S --no-edit` (the message is already prepared) so that it is signed and signed off as well.
 
 == Merging across worktrees
 
@@ -120,7 +144,7 @@ When each branch carries its own version or dependency updates that must not mer
 Across hops run `git merge -s ours --no-ff -m "merge(ours): <source> into <target>"`: the merge is recorded but nothing is carried, so there are no conflicts.
 Down hops stay real merges, so every generation keeps its own updates in its embargoed branches.
 
-Merge messages that involve embargoed branches name the generation branches instead, so history never mentions `embargoed/<role>/`: `Merge branch '7.1.x' into '7.1.x'` for a down hop, `merge(ours): 7.0.x into 7.1.x` for an ours across hop.
+Merge commit subjects carry the subject of the commit being merged forward (see <<merge-commits,Merge commits>>), so history never mentions `embargoed/<role>/`. When the oldest branch brings no commit into the next branch, embargoed branches are named by their generation branches instead: `Merge branch '7.1.x' into '7.1.x'` for a down hop, `merge(ours): 7.0.x into 7.1.x` for an ours across hop.
 
 If `7.0.x`, `7.1.x` and `main` each carry their own unpushed dependency updates:
 
@@ -166,7 +190,7 @@ Dry run: nothing was changed. At the end it would print:
 
 * *Where they are created.* Each feature branch is created in the worktree of its branch (or in the directory you ran from when the branch is checked out nowhere). The worktrees of the branches stay on the feature branches, and the end of the run lists them (`gwws` switches them all back at once). The directory you ran from is switched back, as usual.
 * *Starting on the first feature branch.* If you are already on `feature/7.0.x/bug1` it is the start: it is not created again, and the work on it is what gets merged forward. Any other feature branch that already exists is a problem.
-* *Merge messages.* They use the branch names, `Merge branch '7.0.x' into 'main'`, never the feature names.
+* *Merge messages.* They carry the subject of the commit being merged forward (see <<merge-commits,Merge commits>>), and the branch names when there is none, `Merge branch '7.0.x' into 'main'`, never the feature names.
 * *Upstreams.* The feature branches are created without an upstream. The push commands that are printed use `-u`, so the upstream is the remote you push to: your fork for non-embargoed branches (`--fork-remote`, by default your GitHub login), and the upstream remote of the branch (`commercial`) for the embargoed ones. Nothing is pushed.
 * *Validation.* The branches are validated as usual (clean worktrees, up to date with their upstreams). The first branch may be ahead, and the feature branches then carry those commits. A feature branch whose name is taken, or collides with a branch that is also a directory in the name (a branch called `feature`), is reported with the other problems.
 * `--ours`, `--pause` and `--dry-run` work as before.

@@ -9,6 +9,9 @@ pause_after_merge=0      # --pause
 feature=""               # --feature
 force=0                  # --force (with --feature)
 fork_remote=""           # --fork-remote
+message=""               # --message
+merge_subject=""         # text of the merge subjects (the original commit or --message), empty: git's default
+typeset -a unsigned_commits  # "target<TAB>sha<TAB>subject" of the merges that could not be signed
 typeset -a branches      # positional args, in order
 
 # ---- worktree map, rebuilt by build_worktree_map ----
@@ -60,6 +63,8 @@ worktree (untracked files count); then every branch must match its upstream
 as of the last fetch (nothing is fetched or pulled: run git-branches-fetch and
 git-branches-pull first). The first branch may be ahead of its upstream (that is
 what you merge forward), every other branch must be equal.
+Every merge commit is signed (git commit -S) and has a Signed-off-by trailer. When
+signing fails the merge is committed unsigned, with a warning, and listed at the end.
 Nothing is pushed: the push commands are printed at the end.
 
 OPTIONS:
@@ -93,6 +98,11 @@ OPTIONS:
   --fork-remote REMOTE
                        The remote that gets the feature branches of non-embargoed
                        branches (default: your GitHub login, from 'gh api user')
+  --message, -m MESSAGE
+                       The subject of every merge commit is "merge: MESSAGE" ("merge(ours):
+                       MESSAGE" for --ours hops). Without it the subject comes from the
+                       commit being merged forward, "merge: <its subject>", so it is
+                       required when the oldest branch brings in more than one commit.
   --pause, -P          After each merge, stop so the result can be
                        validated, and say which directory to do it in
   --help, -h           Display this help message
@@ -482,6 +492,25 @@ check_up_to_date() {
 	done
 }
 
+# The subject of the merge commits comes from the commit that is merged forward (the commits the
+# oldest branch brings into the next one), or from --message. More than one commit needs a message.
+validate_message() {
+	local src="${hop_source[1]}" tgt="${hop_target[1]}" n tip
+	if [[ -n "$message" ]]; then
+		merge_subject="$message"
+		return 0
+	fi
+	n=$(git rev-list --count "$tgt..$src" 2>/dev/null) || n=0
+	if (( n > 1 )); then
+		problem "$src brings $n commits into $tgt, a message is required${nl}run again with -m 'MESSAGE', for example -m 'Fix the thing'"
+	elif (( n == 1 )); then
+		tip=$(git rev-list "$tgt..$src")
+		merge_subject=$(git log -1 --format=%s "$tip")
+		merge_subject="${merge_subject#merge: }"
+		merge_subject="${merge_subject#merge(ours): }"
+	fi
+}
+
 # ---------------------------------------------------------------------------
 # Plan evaluation and printing
 # ---------------------------------------------------------------------------
@@ -633,7 +662,7 @@ handle_conflict() {
 	echo "Resolve conflicts in: $dir"
 	echo "Then run:"
 	echo "  git -C \"$dir\" add <conflicted files>   (or: git -C \"$dir\" add -A)"
-	echo "  git -C \"$dir\" commit --no-edit"
+	echo "  git -C \"$dir\" commit -s -S --no-edit"
 	echo ""
 
 	while true; do
@@ -691,9 +720,27 @@ pause_for_validation() {
 # ---------------------------------------------------------------------------
 # Merging
 # ---------------------------------------------------------------------------
+# Commits the merge in `dir` with a Signed-off-by trailer, signed. When signing fails the commit
+# is made unsigned, with a warning, and remembered for the list at the end.
+commit_merge() {
+	local dir="$1" target="$2" subject="$3"
+	local -a msg=(--no-edit)
+	[[ -n "$subject" ]] && msg=(-m "$subject")
+	while true; do
+		git -C "$dir" commit -s -S "${msg[@]}" > /dev/null 2>&1 && return 0
+		if git -C "$dir" commit -s --no-gpg-sign "${msg[@]}" > /dev/null; then
+			echo "Warning: could not sign the merge into $target, committed unsigned." >&2
+			unsigned_commits+=("$target"$'\t'"$(git -C "$dir" rev-parse --short HEAD)"$'\t'"$(git -C "$dir" log -1 --format=%s)")
+			return 0
+		fi
+		echo "✗ Could not commit the merge into '$target'" >&2
+		prompt_retry "$dir"
+	done
+}
+
 merge_branch() {
 	local source="$1" target="$2" kind="$3" base_source="${4:-$1}" base_target="${5:-$2}"
-	local dir current rc output resolved
+	local dir current rc output resolved subject by_rerere=""
 	local msg_source="${base_source#embargoed/*/}" msg_target="${base_target#embargoed/*/}"
 	local -a cmd
 
@@ -714,43 +761,37 @@ merge_branch() {
 			fi
 		fi
 
+		# rerere reuses the conflict resolutions that were recorded before and stages them.
+		# --no-commit: the merge is committed by commit_merge (signed, with Signed-off-by).
+		subject=""
+		cmd=(git -C "$dir" -c rerere.enabled=true -c rerere.autoupdate=true merge --no-commit)
 		if [[ $ours -eq 1 && "$kind" == across ]]; then
-			cmd=(git -C "$dir" merge -s ours --no-ff -m "merge(ours): $msg_source into $msg_target" "$source")
-		elif [[ "$msg_source" != "$source" || "$msg_target" != "$target" ]]; then
-			# embargoed branches read as their generation branches in history
-			cmd=(git -C "$dir" merge --no-edit -m "Merge branch '$msg_source' into '$msg_target'" "$source")
+			subject="merge(ours): ${merge_subject:-$msg_source into $msg_target}"
+			cmd+=(-s ours --no-ff -m "$subject" "$source")
 		else
-			cmd=(git -C "$dir" merge --no-edit "$source")
+			if [[ -n "$merge_subject" ]]; then
+				subject="merge: $merge_subject"
+			elif [[ "$msg_source" != "$source" || "$msg_target" != "$target" ]]; then
+				# embargoed branches read as their generation branches in history
+				subject="Merge branch '$msg_source' into '$msg_target'"
+			fi
+			[[ -n "$subject" ]] && cmd+=(-m "$subject")
+			cmd+=("$source")
 		fi
 
-		resolved=0
-		if (( force )); then
-			# rerere reuses the conflict resolutions that were recorded before and stages them
-			cmd=("${(@)cmd[1,3]}" -c rerere.enabled=true -c rerere.autoupdate=true "${(@)cmd[4,-1]}")
-			output=$("${cmd[@]}" 2>&1)
-			rc=$?
-			print -r -- "$output"
-			resolved=${#${(M)${(f)output}:#(Resolved|Staged) * using previous resolution*}}
-		else
-			"${cmd[@]}"
-			rc=$?
-		fi
+		output=$("${cmd[@]}" 2>&1)
+		rc=$?
+		print -r -- "$output"
+		resolved=${#${(M)${(f)output}:#(Resolved|Staged) * using previous resolution*}}
 
 		if git -C "$dir" rev-parse -q --verify MERGE_HEAD > /dev/null 2>&1; then
-			if (( force )) && (( resolved )) && [[ -z "$(git -C "$dir" diff --name-only --diff-filter=U)" ]]; then
-				echo "  rerere: reused a recorded resolution for $resolved file(s)"
-				if git -C "$dir" -c rerere.enabled=true commit --no-edit > /dev/null; then
-					echo "✓ Merged '$source' into '$target' (dir: $dir), resolved with rerere"
-					if [[ $pause_after_merge -eq 1 ]]; then
-						pause_for_validation "$dir" "merging '$source' into '$target'"
-					fi
-					return 0
-				fi
-				echo "✗ Could not commit the merge of '$source' into '$target'" >&2
-				prompt_retry "$dir"
-				continue
+			if [[ -z "$(git -C "$dir" diff --name-only --diff-filter=U)" ]]; then
+				(( resolved )) && echo "  rerere: reused a recorded resolution for $resolved file(s)"
+				commit_merge "$dir" "$target" "$subject"
+				(( resolved )) && by_rerere=", resolved with rerere"
+				break
 			fi
-			(( force )) && (( resolved )) && echo "  rerere: reused a recorded resolution for $resolved file(s), the rest is yours"
+			(( resolved )) && echo "  rerere: reused a recorded resolution for $resolved file(s), the rest is yours"
 			handle_conflict "$dir" "$source" "$target"
 			break
 		fi
@@ -762,7 +803,7 @@ merge_branch() {
 		break
 	done
 
-	echo "✓ Merged '$source' into '$target' (dir: $dir)"
+	echo "✓ Merged '$source' into '$target' (dir: $dir)$by_rerere"
 
 	if [[ $pause_after_merge -eq 1 ]]; then
 		pause_for_validation "$dir" "merging '$source' into '$target'"
@@ -845,6 +886,10 @@ while [[ $# -gt 0 ]]; do
 		--embargoed|-e) embargoed=1; shift ;;
 		--pause|-P) pause_after_merge=1; shift ;;
 		--force|-F) force=1; shift ;;
+		--message|-m)
+			[[ $# -ge 2 && -n "$2" ]] || usage_error "$1 needs a MESSAGE"
+			message="$2"; shift 2 ;;
+		--message=*) message="${1#--message=}"; [[ -n "$message" ]] || usage_error "--message needs a MESSAGE"; shift ;;
 		--feature|-f)
 			[[ $# -ge 2 && -n "$2" && "$2" != -* ]] || usage_error "$1 needs a FEATURE name"
 			feature="$2"; shift 2 ;;
@@ -948,6 +993,10 @@ fail_if_problems
 check_up_to_date
 fail_if_problems
 
+# 3b. The subject of the merge commits.
+validate_message
+fail_if_problems
+
 # 4. Nothing to do?
 evaluate_plan
 if everything_noop; then
@@ -986,6 +1035,14 @@ echo ""
 echo "Done! Merged ${#hop_source[@]} hop(s)."
 build_worktree_map
 restore_original_branch
+if (( ${#unsigned_commits[@]} )); then
+	echo ""
+	echo "Unsigned commits:"
+	for u in "${unsigned_commits[@]}"; do
+		print -r -- "  ${u%%$'\t'*}  ${${u#*$'\t'}%%$'\t'*}  ${u##*$'\t'}"
+	done
+	echo "Do not push these. Fix signing, then redo the run."
+fi
 if [[ -n "$feature" ]]; then
 	print_feature_summary
 fi

@@ -16,6 +16,12 @@ rc=0
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_EDITOR=true
 
+# ---- signing ----
+# one SSH key for the whole run; every fixture signs with it ($W gets gpg.format=ssh)
+KEYDIR=$(mktemp -d); KEY=$KEYDIR/key
+ssh-keygen -q -t ed25519 -N "" -C t -f $KEY
+trap 'rm -rf $KEYDIR' EXIT
+
 # ---- fixture ----
 # $R root, $S seed repo, $W work clone. Branches: 7.0.x main (oss);
 # embargoed/{frozen,active}/{7.0.x,main} (commercial).
@@ -48,6 +54,8 @@ setup() {
 	git -C $W checkout -q 7.0.x
 	git init -q --bare -b main $R/fork.git
 	git -C $W remote add fork $R/fork.git
+	git -C $W config gpg.format ssh
+	git -C $W config user.signingkey $KEY
 }
 
 # commit FILE on BRANCH in dir DIR (checks the branch out there)
@@ -236,12 +244,12 @@ t "embargoed: merges real changes everywhere, prints one push per remote" '
 	expect_out "git push --atomic commercial"
 '
 
-t "ours: across hops carry nothing, message is merge(ours)" '
+t "ours: across hops carry nothing, subject is merge(ours): <original subject>" '
 	commit_on $W 7.0.x deps.txt
 	run -o 7.0.x main; expect_rc 0
 	contains 7.0.x main
 	lacks_file main deps.txt
-	[[ "$(git -C $W log -1 --format=%s main)" == "merge(ours): 7.0.x into main" ]]
+	[[ "$(git -C $W log -1 --format=%s main)" == "merge(ours): change deps.txt on 7.0.x" ]]
 	[[ $(git -C $W rev-list --parents -1 main | wc -w) -eq 3 ]]
 '
 
@@ -255,17 +263,104 @@ t "ours + embargoed: ours across, real merges down" '
 	lacks_file embargoed/active/main deps.txt
 	contains embargoed/frozen/7.0.x embargoed/active/main
 	contains embargoed/active/7.0.x embargoed/active/main
-	[[ "$(git -C $W log -1 --format=%s embargoed/active/main)" == "merge(ours): 7.0.x into main" ]]
+	[[ "$(git -C $W log -1 --format=%s embargoed/active/main)" == "merge(ours): change deps.txt on 7.0.x" ]]
 '
 
-t "embargoed: merge messages name generation branches" '
+t "embargoed: every merge subject carries the original subject" '
 	commit_on $W 7.0.x fix.txt
 	commit_on $W embargoed/frozen/7.0.x own.txt
 	commit_on $W embargoed/active/7.0.x own2.txt
 	run --allow-ahead -o -e 7.0.x main; expect_rc 0
-	[[ "$(git -C $W log -1 --format=%s embargoed/frozen/7.0.x)" == "Merge branch '"'"'7.0.x'"'"' into '"'"'7.0.x'"'"'" ]]
-	[[ "$(git -C $W log -1 --format=%s embargoed/active/7.0.x)" == "Merge branch '"'"'7.0.x'"'"' into '"'"'7.0.x'"'"'" ]]
-	[[ "$(git -C $W log -1 --format=%s embargoed/frozen/main)" == "merge(ours): 7.0.x into main" ]]
+	[[ "$(git -C $W log -1 --format=%s embargoed/frozen/7.0.x)" == "merge: change fix.txt on 7.0.x" ]]
+	[[ "$(git -C $W log -1 --format=%s embargoed/active/7.0.x)" == "merge: change fix.txt on 7.0.x" ]]
+	[[ "$(git -C $W log -1 --format=%s embargoed/frozen/main)" == "merge(ours): change fix.txt on 7.0.x" ]]
+'
+
+# ---- signing and merge subjects ----
+t "signing: merge commits are signed and have Signed-off-by" '
+	commit_on $W main other.txt
+	commit_on $W 7.0.x fix.txt
+	run --allow-ahead 7.0.x main; expect_rc 0
+	[[ $(git -C $W rev-list --parents -1 main | wc -w) -eq 3 ]]
+	git -C $W cat-file commit main | grep -q "^gpgsig"
+	git -C $W log -1 --format=%B main | grep -q "^Signed-off-by: t <t@t>$"
+	[[ "$(git -C $W log -1 --format=%s main)" == "merge: change fix.txt on 7.0.x" ]]
+	reject_out "Unsigned commits"
+'
+
+t "signing: --ours and embargoed merges are signed too" '
+	commit_on $W 7.0.x deps.txt
+	local g
+	for g in embargoed/frozen/7.0.x embargoed/active/7.0.x embargoed/frozen/main embargoed/active/main; do commit_on $W $g own-${g//\//-}.txt; done
+	run --allow-ahead -o -e 7.0.x main; expect_rc 0
+	local b
+	for b in main embargoed/frozen/7.0.x embargoed/active/7.0.x; do
+		git -C $W cat-file commit $b | grep -q "^gpgsig" || { echo "    $b is not signed"; return 1 }
+		git -C $W log -1 --format=%B $b | grep -q "^Signed-off-by: t <t@t>$" || { echo "    $b has no Signed-off-by"; return 1 }
+	done
+'
+
+t "signing: when signing fails the merge is committed unsigned, warned and listed" '
+	commit_on $W main other.txt
+	commit_on $W 7.0.x fix.txt
+	git -C $W config user.signingkey $R/no-such-key
+	run --allow-ahead 7.0.x main; expect_rc 0
+	expect_out "Warning: could not sign the merge into main, committed unsigned."
+	expect_out "Unsigned commits:"
+	expect_out "main  [0-9a-f]{7}  merge: change fix.txt on 7.0.x"
+	expect_out "Do not push these. Fix signing, then redo the run."
+	! git -C $W cat-file commit main | grep -q "^gpgsig"
+	git -C $W log -1 --format=%B main | grep -q "^Signed-off-by: t <t@t>$"
+'
+
+t "signing: a fast-forward creates no commit" '
+	commit_on $W 7.0.x fix.txt
+	run 7.0.x main; expect_rc 0
+	[[ $(git -C $W rev-parse main) == $(git -C $W rev-parse 7.0.x) ]]
+	[[ $(git -C $W rev-list --parents -1 main | wc -w) -eq 2 ]]
+'
+
+t "message: more than one commit needs -m, and nothing is merged without it" '
+	commit_on $W main other.txt
+	commit_on $W 7.0.x a.txt
+	commit_on $W 7.0.x b.txt
+	local before=$(git -C $W rev-parse main)
+	run --allow-ahead 7.0.x main; expect_rc 1
+	expect_out "Nothing was merged"
+	expect_out "7.0.x brings 2 commits into main, a message is required"
+	[[ $(git -C $W rev-parse main) == $before ]]
+	run --allow-ahead --dry-run 7.0.x main; expect_rc 1
+	expect_out "a message is required"
+'
+
+t "message: -m is the subject of every merge, with the merge: and merge(ours): prefixes" '
+	commit_on $W 7.0.x a.txt
+	commit_on $W 7.0.x b.txt
+	commit_on $W main other.txt
+	local g
+	for g in embargoed/frozen/7.0.x embargoed/active/7.0.x embargoed/frozen/main embargoed/active/main; do commit_on $W $g own-${g//\//-}.txt; done
+	run --allow-ahead -m "Fix the things" -e 7.0.x main; expect_rc 0
+	[[ "$(git -C $W log -1 --format=%s main)" == "merge: Fix the things" ]]
+	[[ "$(git -C $W log -1 --format=%s embargoed/frozen/7.0.x)" == "merge: Fix the things" ]]
+	[[ "$(git -C $W log -1 --format=%s embargoed/active/main)" == "merge: Fix the things" ]]
+'
+
+t "message: -m on --ours hops and overriding a single commit" '
+	commit_on $W 7.0.x deps.txt
+	run --ours --message "Our subject" 7.0.x main; expect_rc 0
+	[[ "$(git -C $W log -1 --format=%s main)" == "merge(ours): Our subject" ]]
+'
+
+t "message: -m needs a value" '
+	run -m; expect_rc 1; expect_out "needs a MESSAGE"
+'
+
+t "message: a subject that is already prefixed is not prefixed twice" '
+	git -C $W checkout -q 7.0.x
+	echo n > $W/n; git -C $W add n; git -C $W commit -qm "merge: Already prefixed"
+	commit_on $W main other.txt
+	run --allow-ahead 7.0.x main; expect_rc 0
+	[[ "$(git -C $W log -1 --format=%s main)" == "merge: Already prefixed" ]]
 '
 
 # A conflict stops at the prompt; resolve it from "another terminal" and press Enter.
@@ -293,7 +388,7 @@ t "feature: creates feature/<branch>/FEATURE, merges them, leaves the branches a
 	has_file feature/7.0.x/bug1 fix.txt
 	has_file feature/main/bug1 fix.txt
 	[[ "$(git -C $W rev-parse 7.0.x)" == $base70 && "$(git -C $W rev-parse main)" == $basemain ]]
-	[[ "$(git -C $W log -1 --format=%s feature/main/bug1)" == "Merge branch '"'"'7.0.x'"'"' into '"'"'main'"'"'" ]]
+	[[ "$(git -C $W log -1 --format=%s feature/main/bug1)" == "merge: change fix.txt on 7.0.x" ]]
 	contains feature/7.0.x/bug1 feature/main/bug1
 	! has_upstream feature/7.0.x/bug1
 	! has_upstream feature/main/bug1
@@ -438,14 +533,14 @@ t "feature: --embargoed makes feature/embargoed/... and pushes them to the comme
 	expect_out "git push --atomic -u fork"
 	expect_out "git push --atomic -u commercial"
 	expect_out "feature/embargoed/frozen/7.0.x/bug1 feature/embargoed/frozen/main/bug1 feature/embargoed/active/7.0.x/bug1 feature/embargoed/active/main/bug1"
-	[[ "$(git -C $W log -1 --format=%s feature/embargoed/frozen/7.0.x/bug1)" == "Merge branch '"'"'7.0.x'"'"' into '"'"'7.0.x'"'"'" ]]
+	[[ "$(git -C $W log -1 --format=%s feature/embargoed/frozen/7.0.x/bug1)" == "merge: change fix.txt on 7.0.x" ]]
 '
 
-t "feature: --ours records across hops with the generation names" '
+t "feature: --ours records across hops with the original subject" '
 	commit_on $W 7.0.x deps.txt
 	run -o -f bug1 --fork-remote fork 7.0.x main; expect_rc 0
 	lacks_file feature/main/bug1 deps.txt
-	[[ "$(git -C $W log -1 --format=%s feature/main/bug1)" == "merge(ours): 7.0.x into main" ]]
+	[[ "$(git -C $W log -1 --format=%s feature/main/bug1)" == "merge(ours): change deps.txt on 7.0.x" ]]
 '
 
 t "feature: worktrees of the base branches move to the feature branches, the run directory is restored" '
@@ -527,6 +622,14 @@ t "gbbmfa: without a feature it behaves as before" '
 	run_a --no-embargoed; expect_rc 0
 	contains 7.0.x main
 	reject_out "Feature branches"
+'
+
+t "gbbmfa: -m is passed on to the merges" '
+	commit_on $W 7.0.x a.txt
+	commit_on $W 7.0.x b.txt
+	commit_on $W main other.txt
+	run_a --no-embargoed --allow-ahead -m "Msg for all"; expect_rc 0
+	[[ "$(git -C $W log -1 --format=%s main)" == "merge: Msg for all" ]]
 '
 
 echo ""
