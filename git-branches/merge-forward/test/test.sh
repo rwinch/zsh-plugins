@@ -39,6 +39,7 @@ setup() {
 	for g in 7.0.x main; do
 		for role in frozen active; do git -C $S branch embargoed/$role/$g $g; done
 	done
+	for g in 6.3.x 6.4.x; do git -C $S branch embargoed/lts/$g 7.0.x; done
 	git -C $S checkout -q main
 	git -C $S push -q oss main 7.0.x
 	git -C $S push -q commercial 'refs/heads/embargoed/*'
@@ -51,6 +52,7 @@ setup() {
 			git -C $W branch -q --track embargoed/$role/$g commercial/embargoed/$role/$g
 		done
 	done
+	for g in 6.3.x 6.4.x; do git -C $W branch -q --track embargoed/lts/$g commercial/embargoed/lts/$g; done
 	git -C $W checkout -q 7.0.x
 	git init -q --bare -b main $R/fork.git
 	git -C $W remote add fork $R/fork.git
@@ -81,7 +83,10 @@ run() {
 run_a() {
 	set +e
 	mkdir -p $R/bin
-	printf "#!/bin/sh\necho %s\n" "${OSS:-7.0.x main}" > $R/bin/spring-versions
+	cat > $R/bin/spring-versions <<EOF
+#!/bin/sh
+case "\$*" in *commercial*) echo "${LTS:-6.3.x 6.4.x}";; *) echo "${OSS:-7.0.x main}";; esac
+EOF
 	chmod +x $R/bin/spring-versions
 	[[ -z "$NOFETCH" ]] && git -C $W fetch -q --all
 	out=$(cd $W && zsh -c "source $PLUGIN; PATH=$R/bin:\$PATH; gbbmfa \"\$@\"" _ "$@" 2>&1)
@@ -379,257 +384,188 @@ t "conflict: prompt appears and resume works" '
 '
 
 # ---------------------------------------------------------------------------
-# --feature
-t "feature: creates feature/<branch>/FEATURE, merges them, leaves the branches alone" '
-	commit_on $W main extra.txt
-	commit_on $W 7.0.x fix.txt
-	local base70=$(git -C $W rev-parse 7.0.x) basemain=$(git -C $W rev-parse main)
-	run --allow-ahead --feature bug1 --fork-remote fork 7.0.x main; expect_rc 0
-	has_file feature/7.0.x/bug1 fix.txt
+# --feature is a selector: nothing is created or switched
+# Feature branches of 7.0.x and main for bug1, checked out in $W and $R/wt-main
+mkfeat() {
+	git -C $W branch -q feature/7.0.x/bug1 7.0.x
+	git -C $W branch -q feature/main/bug1 main
+	git -C $W switch -q feature/7.0.x/bug1
+	git -C $W worktree add -q $R/wt-main feature/main/bug1
+}
+
+t "feature: merges the feature branches in their worktrees, the real branches stay, nothing is pushed or printed to push" '
+	mkfeat
+	commit_on $W feature/7.0.x/bug1 fix.txt
+	commit_on $R/wt-main feature/main/bug1 extra.txt
+	local m=$(git -C $W rev-parse main) b=$(git -C $W rev-parse 7.0.x)
+	run --feature bug1 7.0.x main; expect_rc 0
 	has_file feature/main/bug1 fix.txt
-	[[ "$(git -C $W rev-parse 7.0.x)" == $base70 && "$(git -C $W rev-parse main)" == $basemain ]]
-	[[ "$(git -C $W log -1 --format=%s feature/main/bug1)" == "merge: change fix.txt on 7.0.x" ]]
-	contains feature/7.0.x/bug1 feature/main/bug1
-	! has_upstream feature/7.0.x/bug1
-	! has_upstream feature/main/bug1
-	[[ $(branch_of $W) == 7.0.x ]]
-	expect_out "Created: feature/7.0.x/bug1, feature/main/bug1"
-	expect_out "git push --atomic -u fork"
-	expect_out "feature/7.0.x/bug1 feature/main/bug1"
-	reject_out "git push --atomic oss"
+	lacks_file main fix.txt
+	[[ $(git -C $W rev-parse main) == $m && $(git -C $W rev-parse 7.0.x) == $b ]]
+	[[ "$(git -C $W log -1 --format=%s feature/main/bug1)" == "merge: change fix.txt on feature/7.0.x/bug1" ]]
+	reject_out "git push"
+	reject_out "upstream"
+	[[ $(branch_of $W) == feature/7.0.x/bug1 && $(branch_of $R/wt-main) == feature/main/bug1 ]]
 '
 
-t "feature: dry run prints the feature branches and creates nothing" '
-	commit_on $W 7.0.x fix.txt
-	local before=$(git -C $W for-each-ref --format="%(refname) %(objectname)")
-	run -n -f bug1 --fork-remote fork 7.0.x main; expect_rc 0
-	expect_out "feature/7.0.x/bug1 +from 7.0.x"
-	expect_out "feature/main/bug1 +from main"
-	expect_out "\(1\) feature/7.0.x/bug1 -> feature/main/bug1 +across merge would merge"
-	expect_out "base upstream: oss/main"
-	expect_out "git push --atomic -u fork"
-	[[ "$before" == "$(git -C $W for-each-ref --format="%(refname) %(objectname)")" ]]
-'
-
-t "feature: starting on the first feature branch uses it" '
-	git -C $W checkout -q -b feature/7.0.x/bug1
+t "feature: dry run prints the plan and changes nothing" '
+	mkfeat
 	commit_on $W feature/7.0.x/bug1 fix.txt
-	run --feature bug1 --fork-remote fork 7.0.x main; expect_rc 0
-	expect_out "feature/7.0.x/bug1 +already exists \(current branch\)"
-	reject_out "Creating .feature/7.0.x/bug1."
-	has_file feature/main/bug1 fix.txt
-	lacks_file 7.0.x fix.txt
-	[[ $(branch_of $W) == feature/7.0.x/bug1 ]]
-	expect_out "Created: feature/main/bug1"
+	commit_on $R/wt-main feature/main/bug1 extra.txt
+	local m=$(git -C $W rev-parse feature/main/bug1)
+	run -n --feature bug1 7.0.x main; expect_rc 0
+	expect_out "feature/7.0.x/bug1 -> feature/main/bug1"
+	[[ $(git -C $W rev-parse feature/main/bug1) == $m ]]
 '
 
-t "feature: nothing to merge is judged from the first feature branch when starting on it" '
-	git -C $W checkout -q -b feature/7.0.x/bug1
-	commit_on $W feature/7.0.x/bug1 fix.txt
-	run -n -f bug1 --fork-remote fork 7.0.x main; expect_rc 0
-	expect_out "would merge"
-	reject_out "Everything is up to date"
-'
-
-t "feature: an existing feature branch is a problem, with a hint for the first" '
-	git -C $W branch feature/main/bug1 main
-	git -C $W branch feature/7.0.x/bug1 7.0.x
-	run -f bug1 --fork-remote fork 7.0.x main; expect_rc 1
-	expect_out "2 problem"
-	expect_out "feature/main/bug1: branch already exists"
-	expect_out "feature/7.0.x/bug1: branch already exists \(to start from it, check it out"
-	git -C $W rev-parse -q --verify feature/7.0.x/bug1 > /dev/null
-'
-
-t "feature: --force only applies with --feature" '
-	run --force 7.0.x main; expect_rc 1; expect_out "only applies with --feature"
-'
-
-t "feature: --force reuses existing feature branches and creates the missing ones" '
-	git -C $W branch feature/7.0.x/bug1 7.0.x
-	git -C $W branch feature/main/bug1 main
-	commit_on $W feature/7.0.x/bug1 fix.txt
-	git -C $W checkout -q 7.0.x
-	run --force --feature bug1 --fork-remote fork 7.0.x main; expect_rc 0
-	has_file feature/main/bug1 fix.txt
-	contains feature/7.0.x/bug1 feature/main/bug1
-	not_contains feature/7.0.x/bug1 main
-	[[ $(branch_of $W) == 7.0.x ]]
-	reject_out "Creating"
-	reject_out "Created:"
-	expect_out "git push --atomic -u fork"
-'
-
-t "feature: --force dry run shows reused and new feature branches" '
-	git -C $W branch feature/7.0.x/bug1 7.0.x
-	commit_on $W feature/7.0.x/bug1 fix.txt
-	git -C $W checkout -q 7.0.x
-	run -n --force --feature bug1 --fork-remote fork 7.0.x main; expect_rc 0
-	expect_out "existing ones are reused"
-	expect_out "feature/7.0.x/bug1 +already exists, used as it is"
-	expect_out "feature/main/bug1 +from main"
-	expect_out "Plan \\(rerere is on"
-	expect_out "\\(1\\) feature/7.0.x/bug1 -> feature/main/bug1 +across merge would merge"
-	! git -C $W rev-parse -q --verify feature/main/bug1 > /dev/null
-'
-
-t "feature: --force judges hops from the feature branches (already merged is up to date)" '
-	git -C $W branch feature/7.0.x/bug1 7.0.x
-	git -C $W branch feature/main/bug1 main
-	commit_on $W feature/7.0.x/bug1 fix.txt
-	git -C $W checkout -q feature/main/bug1
-	git -C $W merge -q --no-edit feature/7.0.x/bug1
-	git -C $W checkout -q 7.0.x
-	run --force --feature bug1 --fork-remote fork 7.0.x main; expect_rc 0
-	expect_out "Everything is up to date"
-'
-
-t "feature: --force resolves a conflict that was resolved before with rerere" '
-	git -C $W branch feature/7.0.x/bug1 7.0.x
-	git -C $W branch feature/main/bug1 main
-	git -C $W checkout -q feature/7.0.x/bug1
-	echo A > $W/f; git -C $W commit -qam "A"
-	git -C $W checkout -q feature/main/bug1
-	echo M > $W/f; git -C $W commit -qam "M"
-	pre=$(git -C $W rev-parse HEAD)
-	# the first merge, resolved by hand with rerere recording it
-	git -C $W -c rerere.enabled=true merge --no-edit feature/7.0.x/bug1 > /dev/null 2>&1 || true
-	echo AM > $W/f; git -C $W add f
-	git -C $W -c rerere.enabled=true commit -q --no-edit
-	# the merge is thrown away, as if the branches had been rewritten
-	git -C $W reset -q --hard $pre
-	git -C $W checkout -q 7.0.x
-	run --force --feature bug1 --fork-remote fork 7.0.x main; expect_rc 0
-	expect_out "rerere: reused a recorded resolution for 1 file"
-	expect_out "resolved with rerere"
-	[[ "$(git -C $W show feature/main/bug1:f)" == AM ]]
-	contains feature/7.0.x/bug1 feature/main/bug1
-	[[ -z "$(git -C $W status --porcelain)" ]]
-	[[ $(branch_of $W) == 7.0.x ]]
-'
-
-t "feature: a branch that is also a directory of the name is a problem" '
-	git -C $W branch feature main
-	run -f bug1 --fork-remote fork 7.0.x main; expect_rc 1
-	expect_out "feature/7.0.x/bug1: .feature. is a branch"
-'
-
-t "feature: unknown fork remote and bad names are reported" '
-	run -f bug1 --fork-remote nope 7.0.x main; expect_rc 1
-	expect_out "remote .nope. \(your fork\) does not exist"
-	run -f 7.0.x/bug1 7.0.x main; expect_rc 1; expect_out "must not contain"
-	run --feature; expect_rc 1; expect_out "needs a FEATURE name"
-	run --fork-remote fork 7.0.x main; expect_rc 1; expect_out "only applies with --feature"
-'
-
-t "feature: --embargoed makes feature/embargoed/... and pushes them to the commercial remote" '
-	commit_on $W 7.0.x fix.txt
-	commit_on $W embargoed/frozen/7.0.x own.txt
-	run --allow-ahead -e -f bug1 --fork-remote fork 7.0.x main; expect_rc 0
-	for b in feature/main/bug1 feature/embargoed/frozen/7.0.x/bug1 feature/embargoed/frozen/main/bug1 feature/embargoed/active/7.0.x/bug1 feature/embargoed/active/main/bug1; do
-		has_file $b fix.txt || { echo "    $b lacks fix.txt"; return 1 }
-	done
-	lacks_file embargoed/active/main fix.txt
-	expect_out "git push --atomic -u fork"
-	expect_out "git push --atomic -u commercial"
-	expect_out "feature/embargoed/frozen/7.0.x/bug1 feature/embargoed/frozen/main/bug1 feature/embargoed/active/7.0.x/bug1 feature/embargoed/active/main/bug1"
-	[[ "$(git -C $W log -1 --format=%s feature/embargoed/frozen/7.0.x/bug1)" == "merge: change fix.txt on 7.0.x" ]]
-'
-
-t "feature: --ours records across hops with the original subject" '
-	commit_on $W 7.0.x deps.txt
-	run -o -f bug1 --fork-remote fork 7.0.x main; expect_rc 0
-	lacks_file feature/main/bug1 deps.txt
-	[[ "$(git -C $W log -1 --format=%s feature/main/bug1)" == "merge(ours): change deps.txt on 7.0.x" ]]
-'
-
-t "feature: worktrees of the base branches move to the feature branches, the run directory is restored" '
+t "feature: missing branches, branches not checked out and mixed state are reported together" '
+	git -C $W branch -q feature/7.0.x/bug1 7.0.x
+	git -C $W branch -q feature/main/bug1 main
+	git -C $W switch -q feature/7.0.x/bug1
+	git -C $W branch -q feature/7.1.x/bug1 main
+	run --feature bug1 7.0.x 7.1.x main; expect_rc 1
+	expect_out "feature/7.1.x/bug1: not checked out in any worktree"
+	expect_out "feature/main/bug1: not checked out in any worktree"
+	expect_out "Nothing was merged"
+	git -C $W branch -q -D feature/7.1.x/bug1
+	run --feature bug1 7.0.x 7.1.x main; expect_rc 1
+	expect_out "feature/7.1.x/bug1: branch does not exist"
+	expect_out "gbbfs -c"
 	git -C $W worktree add -q $R/wt-main main
-	commit_on $W 7.0.x fix.txt
-	run -f bug1 --fork-remote fork 7.0.x main; expect_rc 0
-	[[ $(branch_of $R/wt-main) == feature/main/bug1 ]]
-	[[ $(branch_of $W) == 7.0.x ]]
-	expect_out "Worktrees left on a feature branch"
-	expect_out "$R/wt-main is on feature/main/bug1"
+	run --feature bug1 7.0.x main; expect_rc 1
+	expect_out "wt-main is on main, expected feature/main/bug1"
 '
 
-t "feature: a dirty worktree stops everything before any branch is created" '
-	git -C $W worktree add -q $R/wt-main main
-	echo x >> $R/wt-main/f
-	run -f bug1 --fork-remote fork 7.0.x main; expect_rc 1
-	expect_out "main: working tree not clean"
-	! git -C $W rev-parse -q --verify feature/7.0.x/bug1 > /dev/null
+t "feature: without --feature a worktree on a feature branch of the chain is a problem" '
+	git -C $W branch -q feature/7.0.x/bug1 7.0.x
+	git -C $W switch -q feature/7.0.x/bug1
+	run 7.0.x main; expect_rc 1
+	expect_out "is on feature/7.0.x/bug1, expected 7.0.x"
+	expect_out "gbbfs --back"
+'
+
+t "feature: --force and --fork-remote are gone" '
+	run --feature bug1 --force 7.0.x main; expect_rc 1; expect_out "Unknown option"
+	run --feature bug1 --fork-remote fork 7.0.x main; expect_rc 1; expect_out "Unknown option"
+'
+
+t "feature: embargoed feature branches are embargoed/<role>/feature/<generation>/FEATURE" '
+	git -C $W branch -q embargoed/active/feature/7.0.x/bug1 embargoed/active/7.0.x
+	git -C $W branch -q embargoed/active/feature/main/bug1 embargoed/active/main
+	git -C $W switch -q embargoed/active/feature/7.0.x/bug1
+	git -C $W worktree add -q $R/wt-main embargoed/active/feature/main/bug1
+	commit_on $W embargoed/active/feature/7.0.x/bug1 fix.txt
+	commit_on $R/wt-main embargoed/active/feature/main/bug1 extra.txt
+	run --feature bug1 embargoed/active/7.0.x embargoed/active/main; expect_rc 0
+	has_file embargoed/active/feature/main/bug1 fix.txt
 '
 
 # ---------------------------------------------------------------------------
-# gbbmfa
-add_generation() {
-	git -C $S branch 7.1.x main
-	git -C $S push -q oss 7.1.x
-	git -C $W fetch -q oss
-	git -C $W branch -q --track 7.1.x oss/7.1.x
-}
+# lts flows (gbbmfa) and the cherry-pick (+)
+# fake spring-versions: lts 6.3.x 6.4.x (branches embargoed/lts/*), OSS 7.0.x main
+lts_on() { git -C $W checkout -q embargoed/lts/$1 }
 
-t "gbbmfa: infers the feature and starts at the base of the current feature branch" '
-	add_generation
-	git -C $W checkout -q -b feature/7.0.x/bug1 7.0.x
-	commit_on $W feature/7.0.x/bug1 fix.txt
-	OSS="7.0.x 7.1.x main" run_a --no-embargoed --fork-remote fork; expect_rc 0
-	has_file feature/7.1.x/bug1 fix.txt
-	has_file feature/main/bug1 fix.txt
-	contains feature/7.1.x/bug1 feature/main/bug1
-	expect_out "Created: feature/7.1.x/bug1, feature/main/bug1"
+t "gbbmfa: on an lts branch it merges through the lts branches only" '
+	commit_on $W embargoed/lts/6.3.x fix.txt
+	run_a; expect_rc 0
+	has_file embargoed/lts/6.4.x fix.txt
+	lacks_file 7.0.x fix.txt
+	lacks_file embargoed/active/7.0.x fix.txt
 '
 
-t "gbbmfa: drops the older generations when the feature branch is on a newer one" '
-	add_generation
-	git -C $W checkout -q -b feature/7.1.x/bug1 7.1.x
-	commit_on $W feature/7.1.x/bug1 fix.txt
-	OSS="7.0.x 7.1.x main" run_a --no-embargoed -n --fork-remote fork; expect_rc 0
-	reject_out "feature/7.0.x/bug1"
-	expect_out "feature/7.1.x/bug1 +already exists"
-	expect_out "feature/main/bug1 +from main"
+t "gbbmfa: the newest lts branch alone has nothing to merge through" '
+	lts_on 6.4.x
+	run_a; expect_rc 1
+	expect_out "newest lts branch"
+	expect_out "--to-oss"
 '
 
-t "gbbmfa: --feature that matches the current branch behaves the same, another name does not trim" '
-	add_generation
-	git -C $W checkout -q -b feature/7.1.x/bug1 7.1.x
-	commit_on $W feature/7.1.x/bug1 fix.txt
-	commit_on $W 7.0.x other.txt
-	git -C $W checkout -q feature/7.1.x/bug1
-	OSS="7.0.x 7.1.x main" run_a --no-embargoed -n --fork-remote fork --feature bug1; expect_rc 0
-	reject_out "feature/7.0.x/bug1"
-	OSS="7.0.x 7.1.x main" run_a --no-embargoed -n --fork-remote fork -f bug2; expect_rc 0
-	expect_out "feature/7.0.x/bug2 +from 7.0.x"
-	expect_out "feature/main/bug2 +from main"
+t "gbbmfa: --to-oss merges the lts branches, picks onto the oldest OSS branch, then merges forward" '
+	commit_on $W embargoed/lts/6.3.x fix.txt
+	run_a --to-oss; expect_rc 0
+	expect_out "cherry-pick"
+	local b
+	for b in embargoed/lts/6.4.x 7.0.x main embargoed/frozen/7.0.x embargoed/active/main; do has_file $b fix.txt; done
+	[[ "$(git -C $W log -1 --format=%s 7.0.x)" == "change fix.txt on embargoed/lts/6.3.x" ]]
+	git -C $W cat-file commit 7.0.x | grep -q "^gpgsig"
+	git -C $W log -1 --format=%B 7.0.x | grep -q "^Signed-off-by:"
+	[[ $(branch_of $W) == embargoed/lts/6.3.x ]]
+	[[ ! -e $W/.git/gbbmf-state ]]
 '
 
-t "gbbmfa: --feature on another branch uses the full list" '
-	commit_on $W 7.0.x fix.txt
-	run_a --no-embargoed --feature bug1 --fork-remote fork; expect_rc 0
-	has_file feature/main/bug1 fix.txt
+t "gbbmfa: --to-oss with a merge that has its own changes picks the merged result (-m 1)" '
+	commit_on $W embargoed/lts/6.4.x own.txt
+	commit_on $W embargoed/lts/6.3.x fix.txt
+	run_a --allow-ahead --to-oss; expect_rc 0
+	has_file embargoed/lts/6.4.x own.txt
+	has_file 7.0.x fix.txt
+	lacks_file 7.0.x own.txt
 '
 
-t "gbbmfa: a base that is not an OSS branch infers nothing" '
-	git -C $W checkout -q -b feature/embargoed/frozen/7.0.x/bug1 embargoed/frozen/7.0.x
-	run_a --no-embargoed; expect_rc 0
-	expect_out "not one of the OSS branches"
-	reject_out "feature/7.0.x/bug1"
+t "gbbmfa: --to-active-embargoed picks onto the oldest active branch and stays on the active branches" '
+	commit_on $W embargoed/lts/6.3.x fix.txt
+	run_a --to-active-embargoed; expect_rc 0
+	local b
+	for b in embargoed/lts/6.4.x embargoed/active/7.0.x embargoed/active/main; do has_file $b fix.txt; done
+	for b in 7.0.x main embargoed/frozen/7.0.x embargoed/frozen/main; do lacks_file $b fix.txt; done
+	[[ "$(git -C $W log -1 --format=%s embargoed/active/7.0.x)" == "change fix.txt on embargoed/lts/6.3.x" ]]
 '
 
-t "gbbmfa: without a feature it behaves as before" '
-	commit_on $W 7.0.x fix.txt
-	run_a --no-embargoed; expect_rc 0
-	contains 7.0.x main
-	reject_out "Feature branches"
+t "gbbmfa: on an active branch it merges through the active branches only" '
+	commit_on $W embargoed/active/7.0.x fix.txt
+	run_a; expect_rc 0
+	has_file embargoed/active/main fix.txt
+	lacks_file main fix.txt
+'
+
+t "gbbmfa: the flags cannot be combined and need an lts start" '
+	run_a --to-oss --to-active-embargoed; expect_rc 1
+	expect_out "cannot be used together"
+	run_a --to-oss; expect_rc 1
+	expect_out "start from an lts branch"
+	run_a --start 7.0.x --to-active-embargoed; expect_rc 1
+	run_a --start nope; expect_rc 1; expect_out "is not one of the branches"
+'
+
+t "gbbmfa: --start overrides the current branch" '
+	commit_on $W embargoed/lts/6.3.x fix.txt
+	git -C $W checkout -q main
+	run_a --start embargoed/lts/6.3.x -n; expect_rc 0
+	expect_out "embargoed/lts/6.3.x -> embargoed/lts/6.4.x"
+'
+
+t "gbbmfa: the cherry-pick stops when the last lts merge brought in more than the original commits" '
+	git -C $W branch -q embargoed/lts/6.5.x embargoed/lts/6.4.x
+	git -C $W branch -q --set-upstream-to=commercial/embargoed/lts/6.4.x embargoed/lts/6.5.x
+	commit_on $W embargoed/lts/6.5.x own5.txt
+	commit_on $W embargoed/lts/6.4.x own.txt
+	commit_on $W embargoed/lts/6.3.x fix.txt
+	LTS="6.3.x 6.4.x 6.5.x" run_a --allow-ahead --to-oss; expect_rc 1
+	expect_out "brought in more than the original commit"
+	expect_out "extra:"
+	lacks_file 7.0.x fix.txt
+	[[ -e $W/.git/gbbmf-state ]]
+'
+
+t "gbbmf: + needs both chains, one +, and is not allowed with --ours" '
+	run + 7.0.x main; expect_rc 1; expect_out "needs branches before and after"
+	run embargoed/lts/6.3.x + ; expect_rc 1; expect_out "needs branches before and after"
+	run a + b + c d; expect_rc 1; expect_out "Only one"
+	run --ours embargoed/lts/6.3.x + 7.0.x main; expect_rc 1; expect_out "--ours cannot be used with a cherry-pick"
+'
+
+t "gbbmf: --pre-commit runs before the cherry-pick commit too" '
+	commit_on $W embargoed/lts/6.3.x fix.txt
+	run --pre-commit "echo x >> $R/ran; echo g > gen.txt" embargoed/lts/6.3.x embargoed/lts/6.4.x + --embargoed 7.0.x main; expect_rc 0
+	has_file 7.0.x gen.txt
+	has_file 7.0.x fix.txt
 '
 
 t "gbbmfa: -m is passed on to the merges" '
-	commit_on $W 7.0.x a.txt
-	commit_on $W 7.0.x b.txt
 	commit_on $W main other.txt
-	run_a --no-embargoed --allow-ahead -m "Msg for all"; expect_rc 0
-	[[ "$(git -C $W log -1 --format=%s main)" == "merge: Msg for all" ]]
+	commit_on $W 7.0.x fix.txt
+	run_a --allow-ahead -m "Fix it"; expect_rc 0
+	[[ "$(git -C $W log -1 --format=%s main)" == "merge: Fix it" ]]
 '
 
 # ---------------------------------------------------------------------------

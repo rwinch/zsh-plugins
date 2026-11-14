@@ -28,7 +28,7 @@ To fill in the branches, use the `svaob` alias of link:../../spring-versions[spr
 gbbcm $(svaob)
 ----
 
-The alias function `gbbcma` runs that, adds `--embargoed` unless you give `--no-embargoed`, and passes any extra options on, for example `gbbcma --no-embargoed`.
+The alias function `gbbcma` runs that, checks the lts branches as a chain and then the OSS branches with `--embargoed`, takes `--start BRANCH` (inclusive, everything before it is left out), and passes any extra options on. The exit code is 1 when one of the checks fails.
 
 == Usage
 

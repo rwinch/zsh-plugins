@@ -13,9 +13,7 @@ opts=(
 	'(-a --allow-ahead)'{-a,--allow-ahead}'[let any branch in the chain be ahead of its upstream]'
 	'(-o --ours)'{-o,--ours}'[record across hops with git merge -s ours]'
 	'(-e --embargoed)'{-e,--embargoed}'[arguments are OSS generation branches, also merge embargoed branches]'
-	'(-f --feature)'{-f,--feature}'[merge feature branches feature/<branch>/FEATURE instead of the branches]:feature name: '
-	'(-F --force)'{-F,--force}'[with --feature: reuse feature branches that exist, with rerere]'
-	'--fork-remote[remote for the feature branches of non-embargoed branches]:remote:_remotes'
+	'(-f --feature)'{-f,--feature}'[merge the feature branches of the branches (selects them, creates nothing)]:feature name: '
 	'(-m --message)'{-m,--message}'[subject of every merge commit, prefixed with merge: (required when more than one commit is merged)]:message: '
 	'(-c --pre-commit)'{-c,--pre-commit}'[merge without committing, run the command, add everything, then commit]:command: '
 	'--continue[carry on with the run that stopped (takes no other arguments)]'
@@ -23,9 +21,13 @@ opts=(
 	'(-h --help)'{-h,--help}'[show this help message]'
 )
 
-# gbbmfa fills in the OSS branches and --embargoed, and also takes --no-embargoed
+# gbbmfa builds the chain from the current branch (or --start)
 if [[ $service == gbbmfa ]]; then
-	opts+=('--no-embargoed[leave the embargoed branches out]')
+	opts+=(
+		'--start[start at this branch (inclusive)]:branch:_zp_branches'
+		'--to-oss[from an lts branch: cherry-pick onto the oldest OSS branch and merge forward]'
+		'--to-active-embargoed[from an lts branch: cherry-pick onto the oldest active branch and merge forward through the active branches]'
+	)
 fi
 
 _arguments -s $opts \

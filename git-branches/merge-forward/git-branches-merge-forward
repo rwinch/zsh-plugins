@@ -1,5 +1,7 @@
 #!/bin/zsh
 
+source "${0:A:h:h}/lib/gbb-names.zsh"
+
 # ---- options ----
 dry_run=0                # --dry-run
 allow_ahead=0            # --allow-ahead
@@ -7,8 +9,6 @@ ours=0                   # --ours
 embargoed=0              # --embargoed
 pause_after_merge=0      # --pause
 feature=""               # --feature
-force=0                  # --force (with --feature)
-fork_remote=""           # --fork-remote
 message=""               # --message
 pre_commit=""            # --pre-commit
 continue_run=0           # --continue
@@ -35,10 +35,9 @@ typeset -A up_branch     # branch -> branch name on that remote
 typeset -a problems
 typeset -A changed       # branch -> 1 when an earlier hop would change it
 typeset -A feat_of       # base branch -> its feature branch (--feature)
-typeset -A feat_base     # feature branch -> its base branch
-typeset -A twin_created  # feature branch -> 1 once it exists
-start_existing=0         # 1 when the run starts on the first feature branch
-typeset -A twin_existing  # base branch -> 1 when its feature branch exists and is reused
+typeset -a seg_a seg_b   # the chain, and with + the chain that gets the cherry-pick
+typeset -a orig_commits  # the commits that are merged forward (oldest first), for the cherry-pick
+pick_before=""           # tip of the target of the cherry-pick before it started
 
 invoke_dir=""
 original_ref=""
@@ -53,7 +52,7 @@ usage() {
 Usage: git-branches-merge-forward [OPTIONS] BRANCH1 [BRANCH2 ...]
        git-branches-merge-forward [OPTIONS] --embargoed GENERATION [GENERATION ...]
        git-branches-merge-forward [OPTIONS] --feature FEATURE BRANCH1 [BRANCH2 ...]
-       git-branches-merge-forward [OPTIONS] --feature FEATURE --force BRANCH1 [BRANCH2 ...]
+       git-branches-merge-forward [OPTIONS] LTS1 [LTS2 ...] + BRANCH1 [BRANCH2 ...]
        git-branches-merge-forward --continue
 
 Merge a chain of branches forward: BRANCH1 -> BRANCH2 -> ... Each branch is
@@ -87,22 +86,13 @@ OPTIONS:
                        active each embargoed/<role>/<generation> branch down
                        (OSS -> frozen -> active) and across.
   --feature, -f FEATURE
-                       Leave the branches alone and merge feature branches instead:
-                       feature/<branch>/FEATURE is created from each branch, and the
-                       first one is only created. If you are already on the first
-                       feature branch it is the start. Nothing is pushed; the push
-                       commands (to your fork, or the upstream remote for embargoed
-                       branches) are printed at the end.
-  --force, -F          With --feature: reuse feature branches that already exist
-                       (they are merged into as they are) instead of reporting them
-                       as problems; missing ones are still created. 'git rerere' is
-                       on for the merges, so a conflict resolved before is resolved
-                       again by itself, for example after the first feature branch
-                       was rebased. Feature branches have no upstream, so they are
-                       not compared with one.
-  --fork-remote REMOTE
-                       The remote that gets the feature branches of non-embargoed
-                       branches (default: your GitHub login, from 'gh api user')
+                       Merge the feature branches of the branches instead of the branches
+                       (feature/<branch>/FEATURE, embargoed/<role>/feature/<generation>/FEATURE).
+                       It only selects them: nothing is created or switched (see gbbfs).
+                       Without it every worktree must be on its real branch, with it
+                       every feature branch must exist and be checked out in a worktree.
+                       The first branch is only a source. Feature branches have no upstream,
+                       so none is checked and no push commands are printed.
   --message, -m MESSAGE
                        The subject of every merge commit is "merge: MESSAGE" ("merge(ours):
                        MESSAGE" for --ours hops). Without it the subject comes from the
@@ -133,7 +123,7 @@ EXAMPLES:
   git-branches-merge-forward --embargoed 7.0.x main
   git-branches-merge-forward -n -e 7.0.x main
   git-branches-merge-forward --feature bug1 7.0.x 7.1.x main
-  git-branches-merge-forward --feature bug1 --force 7.0.x 7.1.x main   # the feature branches exist
+  git-branches-merge-forward embargoed/lts/6.3.x embargoed/lts/6.4.x + --embargoed 7.0.x 7.1.x main
   git-branches-merge-forward \$(svaob)   # svaob (spring-versions): the OSS branches on one line
 
 DEPENDENCY UPDATES:
@@ -144,6 +134,15 @@ DEPENDENCY UPDATES:
   down hops into each embargoed branch are real merges, so every generation
   keeps its own updates. --allow-ahead is needed because 7.1.x and main are ahead
   of their upstreams; drop it if those updates are already pushed.
+
+CHERRY-PICK (+):
+  A + separates two chains. The first chain is merged forward, then the net change of
+  its last merge (git cherry-pick -m 1) is cherry-picked onto the first branch of the
+  second chain, which is merged forward (with --embargoed, as generations). It is only
+  done when the last merge brought in exactly the commits that were merged forward
+  (the commits of the first merge); otherwise the run stops with an error. The commit
+  keeps the message of the original commit (several commits: the --message text).
+  gbbmfa builds this for --to-oss and --to-active-embargoed. Not with --ours.
 
 REQUIREMENTS:
   - Must be run from within a git repository
@@ -286,84 +285,6 @@ plan_name() {
 	fi
 }
 
-# 1 when the feature branch of the base branch exists and is used as it is (the
-# first one when the run starts on it, any with --force).
-is_existing() {
-	(( ${+twin_existing[$1]} ))
-}
-
-# The ref a branch is compared as: its existing feature branch (it holds the work),
-# otherwise the branch itself.
-eval_ref() {
-	if is_existing "$1"; then
-		echo "${feat_of[$1]}"
-	else
-		echo "$1"
-	fi
-}
-
-# Why a feature branch cannot be created: it exists, or its name collides with an
-# existing branch (git cannot have both feature/7.0.x and feature/7.0.x/bug1).
-feature_conflict() {
-	local twin="$1" prefix="" part
-	local -a parts
-	if branch_exists "$twin"; then
-		echo "branch already exists"
-		return 0
-	fi
-	parts=("${(@s:/:)twin}")
-	for part in "${(@)parts[1,-2]}"; do
-		prefix="${prefix:+$prefix/}$part"
-		if branch_exists "$prefix"; then
-			echo "'$prefix' is a branch, so it cannot also be a directory of branch names"
-			return 0
-		fi
-	done
-	if [[ -n "$(git for-each-ref --count=1 --format=x "refs/heads/$twin/")" ]]; then
-		echo "existing branches live under '$twin/'"
-		return 0
-	fi
-	return 1
-}
-
-is_embargoed_branch() {
-	[[ "$1" == embargoed/* ]]
-}
-
-# The remote a feature branch is pushed to: the fork, or for an embargoed branch
-# the upstream remote of its base branch.
-feature_remote() {
-	if is_embargoed_branch "$1"; then
-		echo "${up_remote[$1]}"
-	else
-		echo "$fork_remote"
-	fi
-}
-
-# Resolves the fork remote (needed when a non-embargoed feature branch is in the plan).
-validate_fork_remote() {
-	local b need=0
-	for b in "${all_branches[@]}"; do
-		is_embargoed_branch "$b" || need=1
-	done
-	(( need )) || return 0
-
-	if [[ -z "$fork_remote" ]]; then
-		if (( ! ${+commands[gh]} )); then
-			problem "no remote for your fork: gh is not installed${nl}pass --fork-remote <remote>"
-			return 0
-		fi
-		fork_remote=$(gh api user --jq .login 2>/dev/null)
-		if [[ -z "$fork_remote" ]]; then
-			problem "no remote for your fork: could not get your GitHub login from 'gh api user'${nl}pass --fork-remote <remote>"
-			return 0
-		fi
-	fi
-	if ! git remote get-url "$fork_remote" > /dev/null 2>&1; then
-		problem "remote '$fork_remote' (your fork) does not exist${nl}git remote add $fork_remote <url of your fork>${nl}or: pass --fork-remote <remote>"
-	fi
-}
-
 # ---------------------------------------------------------------------------
 # Plan
 # ---------------------------------------------------------------------------
@@ -373,19 +294,20 @@ add_hop() {
 	hop_kind+=("$3")
 }
 
-build_plan() {
-	local i n
-	if [[ $embargoed -eq 0 ]]; then
-		for (( i = 2; i <= ${#branches[@]}; i++ )); do
-			add_hop "${branches[$((i - 1))]}" "${branches[$i]}" across
+# Hops of one chain: across hops between neighbours, or with --embargoed (the
+# arguments are OSS generations) also the frozen and active branches.
+plan_chain() {
+	local embargo=$1; shift
+	local -a gens
+	local i n role
+	gens=("$@")
+	n=${#gens[@]}
+	if (( ! embargo )); then
+		for (( i = 2; i <= n; i++ )); do
+			add_hop "${gens[$((i - 1))]}" "${gens[$i]}" across
 		done
 		return 0
 	fi
-
-	local -a gens
-	gens=("${branches[@]}")
-	n=${#gens[@]}
-	local role
 	for (( i = 2; i <= n; i++ )); do
 		add_hop "${gens[$((i - 1))]}" "${gens[$i]}" across
 	done
@@ -402,6 +324,18 @@ build_plan() {
 		done
 	done
 }
+
+build_plan() {
+	if (( ${#seg_b[@]} == 0 )); then
+		plan_chain $embargoed "${seg_a[@]}"
+		return 0
+	fi
+	plan_chain 0 "${seg_a[@]}"
+	add_hop "${seg_a[-1]}" "${seg_b[1]}" pick
+	plan_chain $embargoed "${seg_b[@]}"
+}
+
+has_pick() { (( ${#seg_b[@]} > 0 )) }
 
 # ---------------------------------------------------------------------------
 # Validation
@@ -425,32 +359,11 @@ validate_local() {
 
 	for b in "${all_branches[@]}"; do
 		if [[ -n "$feature" ]]; then
-			if is_existing "$b"; then
-				# the feature branch is used as it is: the directory it is (or will be) checked out in is touched
-				if (( start_existing )) && [[ "$b" == "$chain_first" ]]; then
-					d="$invoke_dir"
-				else
-					d=$(resolve_dir_for_branch "${feat_of[$b]}")
-				fi
-				dir_label[$d]="${dir_label[$d]:+${dir_label[$d]}, }${feat_of[$b]}"
-				r=$(git config "branch.$b.remote")
-				m=$(git config "branch.$b.merge")
-				if [[ -n "$r" && -n "$m" && "$r" != "." ]]; then
-					up_remote[$b]="$r"
-					up_branch[$b]="${m#refs/heads/}"
-				elif (( force )) && is_embargoed_branch "$b"; then
-					problem "$b: no upstream, so the remote of ${feat_of[$b]} is not known${nl}git branch --set-upstream-to=<remote>/$b $b"
-				fi
-				continue
-			fi
-			if m=$(feature_conflict "${feat_of[$b]}"); then
-				if [[ "$b" == "$chain_first" ]] && branch_exists "${feat_of[$b]}"; then
-					m="$m (to start from it, check it out in $invoke_dir and run again, or use --force)"
-				elif branch_exists "${feat_of[$b]}"; then
-					m="$m (use --force to merge into it as it is)"
-				fi
-				problem "${feat_of[$b]}: $m"
-			fi
+			# feature branches have no upstream, the worktree they are checked out in is touched
+			branch_exists "${feat_of[$b]}" || continue
+			d=$(resolve_dir_for_branch "${feat_of[$b]}")
+			dir_label[$d]="${dir_label[$d]:+${dir_label[$d]}, }${feat_of[$b]}"
+			continue
 		fi
 		if ! branch_exists "$b"; then
 			problem "$b: branch does not exist locally${nl}git branch $b <remote>/$b"
@@ -472,6 +385,33 @@ validate_local() {
 	for d in ${(k)dir_label}; do
 		check_dir "$d" "${dir_label[$d]}"
 	done
+}
+
+# --feature: every feature branch exists and is checked out in a worktree, and no real branch
+# of the chain is checked out. Without it: no worktree is on a feature branch of the chain.
+validate_feature_selector() {
+	local b f i
+	if [[ -n "$feature" ]]; then
+		for b in "${all_branches[@]}"; do
+			f="${feat_of[$b]}"
+			if ! branch_exists "$f"; then
+				problem "$f: branch does not exist${nl}gbbfs -c $f"
+				continue
+			fi
+			if ! is_branch_checked_out "$f"; then
+				problem "$f: not checked out in any worktree${nl}gbbfs $f"
+			fi
+			if is_branch_checked_out "$b"; then
+				problem "$(resolve_dir_for_branch "$b") is on $b, expected $f${nl}gbbfs $f"
+			fi
+		done
+	else
+		for (( i = 1; i <= ${#wt_branches[@]}; i++ )); do
+			gbb_feature_parse "${wt_branches[$i]}" || continue
+			(( ${all_branches[(Ie)${reply[1]}]} )) || continue
+			problem "${wt_paths[$i]} is on ${wt_branches[$i]}, expected ${reply[1]}${nl}gbbfs --back ${reply[1]}"
+		done
+	fi
 }
 
 # --continue: the branches exist and the worktrees of the merges still to do are clean. The
@@ -501,7 +441,6 @@ validate_remote_refs() {
 	local b
 	for b in "${all_branches[@]}"; do
 		[[ -z "${up_remote[$b]}" ]] && continue
-		is_existing "$b" && continue
 		if ! git show-ref --verify --quiet "refs/remotes/${up_remote[$b]}/${up_branch[$b]}"; then
 			problem "$b: upstream '$(upstream_display $b)' no longer exists on the remote (gone)${nl}git branch --set-upstream-to=<remote>/$b $b${nl}or: git push -u <remote> $b"
 		fi
@@ -513,7 +452,6 @@ check_up_to_date() {
 	local b allowed unpushed
 	for b in "${all_branches[@]}"; do
 		[[ -z "${up_remote[$b]}" ]] && continue
-		is_existing "$b" && continue
 		git show-ref --verify --quiet "refs/remotes/${up_remote[$b]}/${up_branch[$b]}" || continue
 		ahead_behind "$b"
 		[[ "$ab_behind" -eq 0 && "$ab_ahead" -eq 0 ]] && continue
@@ -535,8 +473,27 @@ check_up_to_date() {
 
 # The subject of the merge commits comes from the commit that is merged forward (the commits the
 # oldest branch brings into the next one), or from --message. More than one commit needs a message.
+# With a cherry-pick the commits are remembered: they are the ones that must be picked.
 validate_message() {
-	local src="${hop_source[1]}" tgt="${hop_target[1]}" n tip
+	local src tgt n tip c
+	if [[ "${hop_kind[1]}" == pick ]]; then
+		# nothing is merged before the pick: the commits are the ones ahead of the branch
+		src=$(plan_name "${hop_source[1]}")
+		if [[ -n "$feature" ]]; then
+			tgt="${hop_source[1]}"
+		else
+			tgt="refs/remotes/${up_remote[$src]}/${up_branch[$src]}"
+		fi
+	else
+		src=$(plan_name "${hop_source[1]}")
+		tgt=$(plan_name "${hop_target[1]}")
+	fi
+	if has_pick; then
+		orig_commits=(${(f)"$(git rev-list --reverse --no-merges "$tgt..$src" 2>/dev/null)"})
+		if (( ${#orig_commits[@]} == 0 )); then
+			problem "$src has no commits to merge forward and cherry-pick"
+		fi
+	fi
 	if [[ -n "$message" ]]; then
 		merge_subject="$message"
 		return 0
@@ -559,7 +516,9 @@ evaluate_plan() {
 	local i b
 	changed=()
 	for (( i = 1; i <= ${#hop_source[@]}; i++ )); do
-		if git merge-base --is-ancestor "refs/heads/$(eval_ref "${hop_source[$i]}")" "refs/heads/$(eval_ref "${hop_target[$i]}")"; then
+		if [[ "${hop_kind[$i]}" == pick ]]; then
+			hop_noop[$i]=0
+		elif git merge-base --is-ancestor "refs/heads/$(plan_name "${hop_source[$i]}")" "refs/heads/$(plan_name "${hop_target[$i]}")"; then
 			hop_noop[$i]=1
 		else
 			hop_noop[$i]=0
@@ -581,55 +540,39 @@ everything_noop() {
 	return 0
 }
 
-print_feature_branches() {
-	local b w=0 twin
-	for b in "${all_branches[@]}"; do
-		(( ${#feat_of[$b]} > w )) && w=${#feat_of[$b]}
-	done
-	if (( force )); then
-		echo "Feature branches (existing ones are reused, new ones are created from their base, no upstream until pushed):"
-	else
-		echo "Feature branches (created from their base, no upstream until pushed):"
-	fi
-	for b in "${all_branches[@]}"; do
-		twin="${feat_of[$b]}"
-		if (( start_existing )) && [[ "$b" == "$chain_first" ]]; then
-			printf '  %-*s  already exists (current branch), used as the start\n' "$w" "$twin"
-		elif is_existing "$b"; then
-			printf '  %-*s  already exists, used as it is\n' "$w" "$twin"
-		else
-			printf '  %-*s  from %s\n' "$w" "$twin" "$b"
-		fi
-	done
-	echo ""
-}
-
 print_plan() {
-	local i ws=0 wt=0 wk=6 mode hop_status dir src tgt up_label=upstream
-	[[ -n "$feature" ]] && up_label="base upstream"
+	local i ws=0 wt=0 wk=6 mode hop_status dir src tgt c
 	for (( i = 1; i <= ${#hop_source[@]}; i++ )); do
 		src=$(plan_name "${hop_source[$i]}")
 		tgt=$(plan_name "${hop_target[$i]}")
 		(( ${#src} > ws )) && ws=${#src}
 		(( ${#tgt} > wt )) && wt=${#tgt}
 	done
-	[[ -n "$feature" ]] && print_feature_branches
 
 	if (( ${#hop_source[@]} > 0 )); then
-		if (( force )); then
-			echo "Plan (rerere is on, so conflict resolutions that were recorded are reused):"
-		else
-			echo "Plan:"
-		fi
+		echo "Plan (rerere is on, so conflict resolutions that were recorded are reused):"
 		for (( i = 1; i <= ${#hop_source[@]}; i++ )); do
 			mode=merge
 			[[ $ours -eq 1 && "${hop_kind[$i]}" == across ]] && mode=ours
-			if [[ "${hop_would[$i]}" -eq 1 ]]; then hop_status="would merge"; else hop_status="up to date"; fi
-			dir=$(resolve_dir_for_branch "${hop_target[$i]}")
-			src=$(plan_name "${hop_source[$i]}")
+			[[ "${hop_kind[$i]}" == pick ]] && mode=cherry-pick
+			if [[ "${hop_kind[$i]}" == pick ]]; then hop_status="would pick"
+			elif [[ "${hop_would[$i]}" -eq 1 ]]; then hop_status="would merge"
+			else hop_status="up to date"; fi
 			tgt=$(plan_name "${hop_target[$i]}")
+			dir=$(resolve_dir_for_branch "$tgt")
+			src=$(plan_name "${hop_source[$i]}")
 			printf '  (%d) %-*s -> %-*s  %-*s %-5s %s\n' "$i" "$ws" "$src" "$wt" "$tgt" "$wk" "${hop_kind[$i]}" "$mode" "$hop_status"
-			printf '        dir: %s   %s: %s\n' "$dir" "$up_label" "$(upstream_display "${hop_target[$i]}")"
+			if [[ -n "${up_remote[${hop_target[$i]}]}" ]]; then
+				printf '        dir: %s   upstream: %s\n' "$dir" "$(upstream_display "${hop_target[$i]}")"
+			else
+				printf '        dir: %s\n' "$dir"
+			fi
+			if [[ "${hop_kind[$i]}" == pick ]]; then
+				echo "        the net change of the merge into $src (git cherry-pick -m 1), exactly:"
+				for c in "${orig_commits[@]}"; do
+					echo "          $(git log -1 --format='%h %s' "$c")"
+				done
+			fi
 		done
 	fi
 }
@@ -638,21 +581,6 @@ print_plan() {
 print_push_commands() {
 	local -a remotes refs
 	local b r i rb rr
-	if [[ -n "$feature" ]]; then
-		for b in "${all_branches[@]}"; do
-			r=$(feature_remote "$b")
-			(( ${remotes[(Ie)$r]} )) || remotes+=("$r")
-		done
-		for r in "${remotes[@]}"; do
-			refs=()
-			for b in "${all_branches[@]}"; do
-				[[ "$(feature_remote "$b")" == "$r" ]] && refs+=("${feat_of[$b]}")
-			done
-			print -r -- "  git push --atomic -u $r \\"
-			print -r -- "    ${refs[*]}"
-		done
-		return 0
-	fi
 	for b in "${all_branches[@]}"; do
 		r="${up_remote[$b]}"
 		(( ${remotes[(Ie)$r]} )) || remotes+=("$r")
@@ -765,9 +693,10 @@ pause_for_validation() {
 # Commits the merge in `dir` with a Signed-off-by trailer, signed. When signing fails the commit
 # is made unsigned, with a warning, and remembered for the list at the end.
 commit_merge() {
-	local dir="$1" target="$2" subject="$3"
+	local dir="$1" target="$2" subject="$3" reuse="$4"
 	local -a msg=(--no-edit)
 	[[ -n "$subject" ]] && msg=(-m "$subject")
+	[[ -n "$reuse" ]] && msg=(-C "$reuse")
 	while true; do
 		git -C "$dir" commit -s -S "${msg[@]}" > /dev/null 2>&1 && return 0
 		if git -C "$dir" commit -s --no-gpg-sign "${msg[@]}" > /dev/null; then
@@ -786,8 +715,9 @@ save_state() {
 	{
 		print -r -- "st_branches=(${(j: :)${(@q)branches}})"
 		print -r -- "st_allow_ahead=$allow_ahead st_ours=$ours st_embargoed=$embargoed st_pause=$pause_after_merge"
-		print -r -- "st_force=$force st_feature=${(q)feature} st_fork_remote=${(q)fork_remote}"
+		print -r -- "st_feature=${(q)feature}"
 		print -r -- "st_message=${(q)message} st_merge_subject=${(q)merge_subject} st_pre_commit=${(q)pre_commit}"
+		print -r -- "st_orig=(${(j: :)${(@q)orig_commits}}) st_pick_before=${(q)pick_before}"
 		print -r -- "st_position=$cur_pos"
 	} > "$state_file"
 }
@@ -916,11 +846,116 @@ merge_branch() {
 	fi
 }
 
+# A conflict of the cherry-pick: it is committed by you, with the message of the original commit.
+handle_pick_conflict() {
+	local dir="$1" source="$2" target="$3" hint
+	[[ ${#orig_commits[@]} -eq 1 ]] && hint="-C ${orig_commits[1]}" || hint="-m '<message>'"
+	echo ""
+	echo "✗ Conflict cherry-picking the change of '$source' onto '$target'"
+	echo ""
+	echo "Resolve conflicts in: $dir"
+	echo "Then commit EVERYTHING yourself, including any other files:"
+	echo "  git -C \"$dir\" add -A"
+	echo "  git -C \"$dir\" commit -s -S $hint"
+	[[ -n "$pre_commit" ]] && echo "The --pre-commit command is not run again for this branch."
+	echo ""
+	while true; do
+		echo "Resolved? [Enter=resume / Ctrl+C=abort]"
+		read_tty "$dir"
+		if [[ -z "$(git -C "$dir" diff --name-only --diff-filter=U)" && "$(git -C "$dir" rev-parse HEAD)" != "$pick_before" ]] && is_clean "$dir"; then
+			echo "✓ Conflict resolved"
+			return 0
+		fi
+		echo "Still not resolved: unmerged paths, uncommitted changes, or no new commit on '$target'."
+	done
+}
+
+# Everything is in the index: run --pre-commit, add everything, commit with the original message.
+finish_pick() {
+	local dir="$1" target="$2" reuse="" subject=""
+	if [[ ${#orig_commits[@]} -eq 1 ]]; then reuse="${orig_commits[1]}"; else subject="$merge_subject"; fi
+	if [[ -n "$pre_commit" ]]; then
+		run_pre_commit "$dir" "$target"
+		git -C "$dir" add -A
+	fi
+	if git -C "$dir" diff --cached --quiet; then
+		echo "✗ The cherry-pick onto '$target' changes nothing (the change is already there?)" >&2
+		print_stop_message
+		exit 1
+	fi
+	commit_merge "$dir" "$target" "$subject" "$reuse"
+}
+
+# Cherry-picks the net change of the last merge of the first chain onto `target`.
+pick_hop() {
+	local source="$1" target="$2" dir current tip parents n c
+	local -a want got pickargs
+	build_worktree_map
+	dir=$(resolve_dir_for_branch "$target")
+	tip=$(git rev-parse "refs/heads/$source")
+	parents=(${(s: :)"$(git rev-list --parents -n1 "$tip")"})
+	if (( ${#parents[@]} == 3 )); then
+		# the last merge must have brought in exactly the original commits
+		want=(${(o)orig_commits})
+		got=(${(o)${(f)"$(git rev-list --no-merges "$tip^1..$tip^2")"}})
+		if [[ "${want[*]}" != "${got[*]}" ]]; then
+			echo "Error: the merge into $source brought in more than the original commit(s), so it cannot be cherry-picked:" >&2
+			for c in ${got:|want}; do echo "  extra: $(git log -1 --format='%h %s' "$c")" >&2; done
+			echo "The merges before this one are done and committed." >&2
+			print_stop_message
+			exit 1
+		fi
+		pickargs=(-m 1 "$tip")
+	else
+		# the last branch got the commits by a fast-forward (or is the first branch): pick them
+		pickargs=("${orig_commits[@]}")
+	fi
+	echo ""
+	echo "Cherry-picking the change of '$source' onto '$target' (dir: $dir)"
+	current=$(git -C "$dir" rev-parse --abbrev-ref HEAD)
+	if [[ "$current" != "$target" ]]; then
+		echo "  → Checking out '$target' in $dir"
+		git -C "$dir" checkout "$target" > /dev/null || { echo "✗ Failed to check out '$target' in $dir" >&2; print_stop_message; exit 1 }
+	fi
+	pick_before=$(git -C "$dir" rev-parse HEAD)
+	save_state $cur_pos
+	if ! git -C "$dir" cherry-pick -n "${pickargs[@]}"; then
+		if [[ -n "$(git -C "$dir" diff --name-only --diff-filter=U)" ]]; then
+			handle_pick_conflict "$dir" "$source" "$target"
+			echo "✓ Cherry-picked onto '$target' (dir: $dir)"
+			return 0
+		fi
+		echo "✗ The cherry-pick onto '$target' failed" >&2
+		print_stop_message
+		exit 1
+	fi
+	finish_pick "$dir" "$target"
+	echo "✓ Cherry-picked onto '$target' (dir: $dir)"
+}
+
 # The first hop of --continue: the merge may be in progress, done, or not started.
 resume_hop() {
 	local source="$1" target="$2" kind="$3" base_source="$4" base_target="$5" dir
 	build_worktree_map
 	dir=$(resolve_dir_for_branch "$target")
+	if [[ "$kind" == pick ]]; then
+		if [[ -n "$pick_before" && "$(git rev-parse "refs/heads/$target")" != "$pick_before" ]]; then
+			echo ""
+			echo "'$target' already has the cherry-pick, moving on"
+		elif [[ -n "$(git -C "$dir" status --porcelain)" ]]; then
+			echo ""
+			echo "Continuing the cherry-pick onto '$target' that is in progress (dir: $dir)"
+			if [[ -n "$(git -C "$dir" diff --name-only --diff-filter=U)" ]]; then
+				handle_pick_conflict "$dir" "$source" "$target"
+			else
+				finish_pick "$dir" "$target"
+			fi
+			echo "✓ Cherry-picked onto '$target' (dir: $dir)"
+		else
+			pick_hop "$source" "$target"
+		fi
+		return 0
+	fi
 	if git -C "$dir" rev-parse -q --verify MERGE_HEAD > /dev/null 2>&1; then
 		echo ""
 		echo "Continuing the merge of '$source' into '$target' that is in progress (dir: $dir)"
@@ -937,49 +972,6 @@ resume_hop() {
 	else
 		merge_branch "$source" "$target" "$kind" "$base_source" "$base_target"
 	fi
-}
-
-# Creates the feature branch of `base` (no upstream) in the directory of `base`.
-create_feature_branch() {
-	local base="$1" twin="${feat_of[$1]}" dir
-	(( ${+twin_created[$twin]} )) && return 0
-
-	while true; do
-		build_worktree_map
-		dir=$(resolve_dir_for_branch "$base")
-		echo ""
-		echo "Creating '$twin' from '$base' (dir: $dir)"
-		if git -C "$dir" checkout --quiet -b "$twin" --no-track "$base"; then
-			break
-		fi
-		echo "✗ Failed to create '$twin' in $dir" >&2
-		prompt_retry "$dir"
-	done
-	twin_created[$twin]=1
-	echo "✓ Created '$twin' from '$base' (dir: $dir)"
-}
-
-# After a run: the worktrees (other than the one you ran from) that were left on a feature branch.
-print_feature_summary() {
-	local b i dirs=0
-	local -a created
-	for b in "${all_branches[@]}"; do
-		is_existing "$b" && continue
-		created+=("${feat_of[$b]}")
-	done
-	if (( ${#created[@]} )); then
-		echo "Created: ${(j:, :)created}"
-	fi
-
-	build_worktree_map
-	for b in "${all_branches[@]}"; do
-		for (( i = 1; i <= ${#wt_branches[@]}; i++ )); do
-			[[ "${wt_branches[$i]}" == "${feat_of[$b]}" && "${wt_paths[$i]}" != "$invoke_dir" ]] || continue
-			(( dirs )) || echo "Worktrees left on a feature branch:"
-			dirs=1
-			echo "  ${wt_paths[$i]} is on ${feat_of[$b]} (git -C \"${wt_paths[$i]}\" switch $b to go back)"
-		done
-	done
 }
 
 on_abort() {
@@ -1024,7 +1016,6 @@ while [[ $# -gt 0 ]]; do
 			[[ $# -ge 2 && -n "$2" ]] || usage_error "$1 needs a COMMAND"
 			pre_commit="$2"; shift 2 ;;
 		--pre-commit=*) pre_commit="${1#--pre-commit=}"; [[ -n "$pre_commit" ]] || usage_error "--pre-commit needs a COMMAND"; shift ;;
-		--force|-F) force=1; shift ;;
 		--message|-m)
 			[[ $# -ge 2 && -n "$2" ]] || usage_error "$1 needs a MESSAGE"
 			message="$2"; shift 2 ;;
@@ -1033,9 +1024,6 @@ while [[ $# -gt 0 ]]; do
 			[[ $# -ge 2 && -n "$2" && "$2" != -* ]] || usage_error "$1 needs a FEATURE name"
 			feature="$2"; shift 2 ;;
 		--feature=*) feature="${1#--feature=}"; [[ -n "$feature" ]] || usage_error "--feature needs a FEATURE name"; shift ;;
-		--fork-remote)
-			[[ $# -ge 2 && -n "$2" && "$2" != -* ]] || usage_error "--fork-remote needs a remote name"
-			fork_remote="$2"; shift 2 ;;
 		--help|-h) usage; exit 0 ;;
 		-*) usage_error "Unknown option: $1" ;;
 		*) branches+=("$1"); shift ;;
@@ -1045,31 +1033,54 @@ done
 # ---------------------------------------------------------------------------
 # Argument checks (no git yet)
 # ---------------------------------------------------------------------------
+# The chains: with + the part before it is merged forward, picked onto the first branch of the part after it.
+split_chains() {
+	local i
+	seg_a=(); seg_b=()
+	local plus=${branches[(Ie)+]}
+	if (( plus )); then
+		seg_a=("${(@)branches[1,plus-1]}")
+		seg_b=("${(@)branches[plus+1,-1]}")
+	else
+		seg_a=("${(@)branches}")
+	fi
+}
+
 if (( dry_run )) && [[ -n "$pre_commit" ]]; then
 	usage_error "--pre-commit cannot be used with --dry-run"
 fi
 
-if (( continue_run )); then
-	:
-elif [[ $embargoed -eq 1 ]]; then
-	[[ ${#branches[@]} -ge 1 ]] || usage_error "--embargoed needs at least one generation branch"
-elif [[ ${#branches[@]} -eq 0 ]]; then
-	usage_error "At least two branches are required (or use --embargoed)"
-elif [[ ${#branches[@]} -eq 1 ]]; then
-	usage_error "At least two branches are required (a single branch needs --embargoed)"
+if (( ! continue_run )); then
+	split_chains
+	local plus_count=${#${(M)branches:#+}}
+	if (( plus_count > 1 )); then
+		usage_error "Only one + is allowed"
+	fi
+	if (( plus_count )); then
+		(( ${#seg_a[@]} >= 1 && ${#seg_b[@]} >= 1 )) || usage_error "+ needs branches before and after it"
+		(( ours )) && usage_error "--ours cannot be used with a cherry-pick (+): nothing would be carried"
+		if (( embargoed )); then
+			:
+		elif (( ${#seg_b[@]} < 2 )); then
+			usage_error "At least two branches are required after the + (or use --embargoed)"
+		fi
+	elif [[ $embargoed -eq 1 ]]; then
+		[[ ${#branches[@]} -ge 1 ]] || usage_error "--embargoed needs at least one generation branch"
+	elif [[ ${#branches[@]} -eq 0 ]]; then
+		usage_error "At least two branches are required (or use --embargoed)"
+	elif [[ ${#branches[@]} -eq 1 ]]; then
+		usage_error "At least two branches are required (a single branch needs --embargoed)"
+	fi
 fi
 
 if [[ -n "$feature" ]]; then
 	[[ "$feature" != */* ]] || usage_error "The FEATURE name must not contain '/' (got '$feature')"
 	git check-ref-format --branch "feature/x/$feature" > /dev/null 2>&1 || usage_error "'$feature' is not a valid branch name part"
-elif [[ -n "$fork_remote" ]]; then
-	usage_error "--fork-remote only applies with --feature"
-elif (( force )); then
-	usage_error "--force only applies with --feature"
 fi
 
 typeset -A seen_arg
 for b in "${branches[@]}"; do
+	[[ "$b" == + ]] && continue
 	if (( ${+seen_arg[$b]} )); then
 		usage_error "Branch '$b' is given more than once"
 	fi
@@ -1090,8 +1101,10 @@ if (( continue_run )); then
 	source "$state_file"
 	branches=("${(@)st_branches}")
 	allow_ahead=$st_allow_ahead ours=$st_ours embargoed=$st_embargoed pause_after_merge=$st_pause
-	force=$st_force feature="$st_feature" fork_remote="$st_fork_remote"
+	feature="$st_feature"
 	message="$st_message" merge_subject="$st_merge_subject" pre_commit="$st_pre_commit"
+	orig_commits=("${(@)st_orig}") pick_before="$st_pick_before"
+	split_chains
 elif [[ -f "$state_file" ]] && (( ! dry_run )); then
 	source "$state_file"
 	echo "Error: an unfinished merge forward is saved (${st_branches[*]})" >&2
@@ -1120,27 +1133,12 @@ for (( i = 1; i <= ${#hop_source[@]}; i++ )); do
 	add_branch "${hop_source[$i]}"
 	add_branch "${hop_target[$i]}"
 done
-[[ ${#branches[@]} -gt 0 ]] && chain_first="${branches[1]}"
+[[ ${#seg_a[@]} -gt 0 ]] && chain_first="${seg_a[1]}"
 
 if [[ -n "$feature" ]]; then
 	for b in "${all_branches[@]}"; do
-		feat_of[$b]="feature/$b/$feature"
-		feat_base[${feat_of[$b]}]="$b"
+		feat_of[$b]=$(gbb_feature_branch "$b" "$feature")
 	done
-	# already on the first feature branch: it is the start, nothing is created for it
-	if [[ $original_detached -eq 0 && "$original_ref" == "${feat_of[$chain_first]}" ]]; then
-		start_existing=1
-		twin_existing[$chain_first]=1
-		twin_created[${feat_of[$chain_first]}]=1
-	fi
-	# --force (and --continue): every other feature branch that exists is used as it is
-	if (( force || continue_run )); then
-		for b in "${all_branches[@]}"; do
-			branch_exists "${feat_of[$b]}" || continue
-			twin_existing[$b]=1
-			twin_created[${feat_of[$b]}]=1
-		done
-	fi
 fi
 
 if (( continue_run )); then
@@ -1148,17 +1146,17 @@ if (( continue_run )); then
 	fail_if_problems
 	echo "Continuing merge forward (${branches[*]}), from merge $st_position of ${#hop_source[@]}"
 else
-# 1. Local validation: exist, upstream, clean.
+# 1. Local validation: exist, upstream, clean, and the feature branches or real branches checked out.
+validate_feature_selector
 validate_local
 fail_if_problems
 
 # 2. Remote refs: upstreams exist.
 validate_remote_refs
-[[ -n "$feature" ]] && validate_fork_remote
 fail_if_problems
 
-# 3. Every branch must match its upstream.
-check_up_to_date
+# 3. Every branch must match its upstream (not the feature branches, they have none).
+[[ -z "$feature" ]] && check_up_to_date
 fail_if_problems
 
 # 3b. The subject of the merge commits.
@@ -1176,8 +1174,11 @@ print_plan
 
 if [[ $dry_run -eq 1 ]]; then
 	echo ""
-	echo "Dry run: nothing was changed. At the end it would print:"
-	print_push_commands
+	echo "Dry run: nothing was changed."
+	if [[ -z "$feature" ]]; then
+		echo "At the end it would print:"
+		print_push_commands
+	fi
 	exit 0
 fi
 fi
@@ -1194,18 +1195,12 @@ fi
 
 for (( i = start_hop; i <= ${#hop_source[@]}; i++ )); do
 	save_state $i
-	if [[ -n "$feature" ]]; then
-		create_feature_branch "${hop_source[$i]}"
-		create_feature_branch "${hop_target[$i]}"
-		if (( continue_run && i == start_hop )); then
-			resume_hop "$(plan_name "${hop_source[$i]}")" "$(plan_name "${hop_target[$i]}")" "${hop_kind[$i]}" "${hop_source[$i]}" "${hop_target[$i]}"
-		else
-			merge_branch "$(plan_name "${hop_source[$i]}")" "$(plan_name "${hop_target[$i]}")" "${hop_kind[$i]}" "${hop_source[$i]}" "${hop_target[$i]}"
-		fi
-	elif (( continue_run && i == start_hop )); then
-		resume_hop "${hop_source[$i]}" "${hop_target[$i]}" "${hop_kind[$i]}" "${hop_source[$i]}" "${hop_target[$i]}"
+	if (( continue_run && i == start_hop )); then
+		resume_hop "$(plan_name "${hop_source[$i]}")" "$(plan_name "${hop_target[$i]}")" "${hop_kind[$i]}" "${hop_source[$i]}" "${hop_target[$i]}"
+	elif [[ "${hop_kind[$i]}" == pick ]]; then
+		pick_hop "$(plan_name "${hop_source[$i]}")" "$(plan_name "${hop_target[$i]}")"
 	else
-		merge_branch "${hop_source[$i]}" "${hop_target[$i]}" "${hop_kind[$i]}"
+		merge_branch "$(plan_name "${hop_source[$i]}")" "$(plan_name "${hop_target[$i]}")" "${hop_kind[$i]}" "${hop_source[$i]}" "${hop_target[$i]}"
 	fi
 done
 
@@ -1225,10 +1220,9 @@ if (( ${#unsigned_commits[@]} )); then
 	done
 	echo "Do not push these. Fix signing, then redo the run."
 fi
-if [[ -n "$feature" ]]; then
-	print_feature_summary
-fi
 
-echo ""
-echo "Nothing has been pushed. To publish, run:"
-print_push_commands
+if [[ -z "$feature" ]]; then
+	echo ""
+	echo "Nothing has been pushed. To publish, run:"
+	print_push_commands
+fi

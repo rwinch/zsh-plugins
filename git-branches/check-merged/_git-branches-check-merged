@@ -17,7 +17,9 @@ _git_branches_check_merged_branches() {
 	fi
 }
 
-_arguments -s \
+local -a extra
+[[ $service == gbbcma ]] && extra=('--start[start at this branch (inclusive)]:branch:_git_branches_check_merged_branches')
+_arguments -s $extra \
 	'(-l --local)'{-l,--local}'[check the local branches (the default)]' \
 	'(-R --remote)'{-R,--remote}'[check the upstream branches as of the last fetch]' \
 	'(-e --embargoed)'{-e,--embargoed}'[arguments are OSS generation branches, oldest to newest]' \
