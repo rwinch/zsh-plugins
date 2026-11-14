@@ -66,6 +66,8 @@ git branches-merge-forward [OPTIONS] --feature FEATURE BRANCH1 BRANCH2 [BRANCH3 
 | `--fork-remote REMOTE` | | With `--feature`: the remote the feature branches of non-embargoed branches are pushed to. Default: your GitHub login (from `gh api user`), the name `git-clone-convention` gives your fork.
 | `--message MESSAGE` | `-m` | The subject of every merge commit is `merge: MESSAGE` (`merge(ours): MESSAGE` for `--ours` hops). Required when the oldest branch brings in more than one commit. See <<merge-commits,Merge commits>>.
 | `--pause` | `-P` | After each merge, stop so that the result can be validated, and say which directory to do it in.
+| `--pre-commit COMMAND` | `-c` | Merge without committing, run `COMMAND`, add everything and commit. See <<pre-commit,Pre-commit command>>. Not allowed with `--dry-run`.
+| `--continue` | | Carry on with the run that stopped. Takes no other arguments. See <<pre-commit,Pre-commit command>>.
 | `--help` | `-h` | Display the help message.
 |===
 
@@ -80,6 +82,25 @@ Nothing changes until all of this passes. Problems are collected and reported to
 
 A missing upstream is reported with the command that sets it (`git branch --set-upstream-to=<remote>/<branch> <branch>`).
 Each branch is compared with its *own* upstream, so there is no `--remote` option.
+
+[[pre-commit]]
+== Pre-commit command and `--continue`
+
+`--pre-commit COMMAND` runs a command on every merge, just before the merge commit, for example to run tooling that fixes that branch or checks it.
+
+* The merge is made with `--no-commit`. `COMMAND` runs with `sh -c`, in the worktree of the branch being merged, and its output is shown. Then everything is added (`git add -A`, ignored files stay ignored) and committed (signed, signed off).
+* It runs for every branch that is merged. A fast-forward has no merge commit, so the command does not run for it.
+* When `COMMAND` fails the run waits. Open another console and fix it there, then press Enter to commit what is in the worktree (everything is added), or `a` to abort. An abort leaves the merge in progress.
+* When a merge has a conflict the usual prompt appears and `COMMAND` is not run again for that branch: commit *everything* yourself (`git add -A`, including files the command would have changed, then `git commit -s -S --no-edit`).
+* `--pre-commit` cannot be used with `--dry-run`.
+
+Every run saves its branches, flags, command, message and position in `gbbmf-state` in the git directory, and removes it when the run finishes. A run that fails, is aborted or is interrupted (Ctrl+C) leaves it and prints `To finish: gbbmf --continue`. Another run is refused while it exists (delete the file to drop it).
+
+`--continue` takes no other arguments. It carries on at the merge that stopped:
+
+* the merge is still in progress: the command runs again, everything is added and committed (with a conflict, the usual prompt);
+* the merge was already committed (for example by you): it is skipped;
+* then the rest of the chain is merged, and the state is removed at the end.
 
 [[merge-commits]]
 == Merge commits

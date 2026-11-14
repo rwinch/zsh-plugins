@@ -17,6 +17,8 @@ opts=(
 	'(-F --force)'{-F,--force}'[with --feature: reuse feature branches that exist, with rerere]'
 	'--fork-remote[remote for the feature branches of non-embargoed branches]:remote:_remotes'
 	'(-m --message)'{-m,--message}'[subject of every merge commit, prefixed with merge: (required when more than one commit is merged)]:message: '
+	'(-c --pre-commit)'{-c,--pre-commit}'[merge without committing, run the command, add everything, then commit]:command: '
+	'--continue[carry on with the run that stopped (takes no other arguments)]'
 	'(-P --pause)'{-P,--pause}'[stop after each merge so the result can be validated]'
 	'(-h --help)'{-h,--help}'[show this help message]'
 )

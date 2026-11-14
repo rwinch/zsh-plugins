@@ -10,6 +10,10 @@ feature=""               # --feature
 force=0                  # --force (with --feature)
 fork_remote=""           # --fork-remote
 message=""               # --message
+pre_commit=""            # --pre-commit
+continue_run=0           # --continue
+state_file=""            # where the run is saved (in the git directory)
+cur_pos=0                # index of the hop being merged
 merge_subject=""         # text of the merge subjects (the original commit or --message), empty: git's default
 typeset -a unsigned_commits  # "target<TAB>sha<TAB>subject" of the merges that could not be signed
 typeset -a branches      # positional args, in order
@@ -50,6 +54,7 @@ Usage: git-branches-merge-forward [OPTIONS] BRANCH1 [BRANCH2 ...]
        git-branches-merge-forward [OPTIONS] --embargoed GENERATION [GENERATION ...]
        git-branches-merge-forward [OPTIONS] --feature FEATURE BRANCH1 [BRANCH2 ...]
        git-branches-merge-forward [OPTIONS] --feature FEATURE --force BRANCH1 [BRANCH2 ...]
+       git-branches-merge-forward --continue
 
 Merge a chain of branches forward: BRANCH1 -> BRANCH2 -> ... Each branch is
 merged in the worktree that has it checked out, or in the directory you run
@@ -103,6 +108,20 @@ OPTIONS:
                        MESSAGE" for --ours hops). Without it the subject comes from the
                        commit being merged forward, "merge: <its subject>", so it is
                        required when the oldest branch brings in more than one commit.
+  --pre-commit, -c COMMAND
+                       Merge without committing, run COMMAND (with sh, in the worktree of
+                       the branch, output shown), add everything (git add -A, ignored
+                       files stay ignored) and commit. Runs for every branch that is
+                       merged (not for a fast-forward). When COMMAND fails it waits: fix
+                       things from another console, then Enter commits what is there, or
+                       a aborts (the merge stays in progress, see --continue). When a merge
+                       has a conflict COMMAND is not run again: commit everything yourself
+                       (git add -A, then git commit). Not allowed with --dry-run.
+  --continue           Carry on with the run that stopped (failed, aborted or Ctrl+C). It
+                       takes no other arguments: the branches, flags, command and message
+                       are saved in the git directory (gbbmf-state) and removed when the
+                       run finishes. A merge that is still in progress runs COMMAND again
+                       and is committed; a merge that was already committed is skipped.
   --pause, -P          After each merge, stop so the result can be
                        validated, and say which directory to do it in
   --help, -h           Display this help message
@@ -455,6 +474,28 @@ validate_local() {
 	done
 }
 
+# --continue: the branches exist and the worktrees of the merges still to do are clean. The
+# merge that was in progress is not checked, and neither are the upstreams (the run moved on).
+validate_continue() {
+	local b i d pos_dir t
+	local -A dir_label
+	for b in "${all_branches[@]}"; do
+		t=$(plan_name "$b")
+		branch_exists "$t" || problem "$t: branch does not exist locally"
+	done
+	(( ${#problems[@]} )) && return 0
+	pos_dir=$(resolve_dir_for_branch "$(plan_name "${hop_target[$st_position]}")")
+	for (( i = st_position + 1; i <= ${#hop_target[@]}; i++ )); do
+		t=$(plan_name "${hop_target[$i]}")
+		d=$(resolve_dir_for_branch "$t")
+		[[ "$d" == "$pos_dir" ]] && continue
+		dir_label[$d]="${dir_label[$d]:+${dir_label[$d]}, }$t"
+	done
+	for d in ${(k)dir_label}; do
+		check_dir "$d" "${dir_label[$d]}"
+	done
+}
+
 # Upstream refs exist.
 validate_remote_refs() {
 	local b
@@ -660,9 +701,10 @@ handle_conflict() {
 	echo "✗ Merge conflict merging '$source' into '$target'"
 	echo ""
 	echo "Resolve conflicts in: $dir"
-	echo "Then run:"
-	echo "  git -C \"$dir\" add <conflicted files>   (or: git -C \"$dir\" add -A)"
+	echo "Then commit EVERYTHING yourself, including any other files:"
+	echo "  git -C \"$dir\" add -A"
 	echo "  git -C \"$dir\" commit -s -S --no-edit"
+	[[ -n "$pre_commit" ]] && echo "The --pre-commit command is not run again for this branch."
 	echo ""
 
 	while true; do
@@ -738,6 +780,70 @@ commit_merge() {
 	done
 }
 
+# Saves what --continue needs: the run and the hop that is being merged.
+save_state() {
+	cur_pos=$1
+	{
+		print -r -- "st_branches=(${(j: :)${(@q)branches}})"
+		print -r -- "st_allow_ahead=$allow_ahead st_ours=$ours st_embargoed=$embargoed st_pause=$pause_after_merge"
+		print -r -- "st_force=$force st_feature=${(q)feature} st_fork_remote=${(q)fork_remote}"
+		print -r -- "st_message=${(q)message} st_merge_subject=${(q)merge_subject} st_pre_commit=${(q)pre_commit}"
+		print -r -- "st_position=$cur_pos"
+	} > "$state_file"
+}
+
+# What to tell when the run stops with the state saved.
+print_stop_message() {
+	local i
+	local -a left
+	[[ -f "$state_file" ]] || return 0
+	for (( i = cur_pos; i <= ${#hop_target[@]}; i++ )); do
+		left+=("$(plan_name "${hop_target[$i]}")")
+	done
+	echo "Not merged yet: ${left[*]}" >&2
+	echo "To finish: gbbmf --continue" >&2
+	[[ -n "$pre_commit" ]] && echo "(it runs the command again for a merge that is still in progress, then goes on)" >&2
+}
+
+# Runs the --pre-commit command in `dir`. On failure waits: Enter goes on, a aborts.
+run_pre_commit() {
+	local dir="$1" target="$2" rc
+	while true; do
+		echo "  pre-commit: $pre_commit"
+		( cd "$dir" && sh -c "$pre_commit" )
+		rc=$?
+		(( rc == 0 )) && return 0
+		echo ""
+		echo "The pre-commit command failed (exit $rc) for $target:"
+		echo "  $pre_commit"
+		echo "The merge into $target is not committed yet:"
+		echo "  $dir"
+		echo ""
+		echo "Open another console, fix it there, then come back."
+		echo "  Enter  git add -A and commit everything as it is now"
+		echo "  a      abort (the merge stays in progress)"
+		read_tty "$dir"
+		if [[ "$REPLY_TTY" == a || "$REPLY_TTY" == A ]]; then
+			echo "" >&2
+			echo "Aborted. The merge into $target is still in progress in" >&2
+			echo "  $dir" >&2
+			print_stop_message
+			exit 1
+		fi
+		return 0
+	done
+}
+
+# The merge in `dir` has no conflicts: run --pre-commit, add everything, commit.
+finish_merge() {
+	local dir="$1" target="$2" subject="$3"
+	if [[ -n "$pre_commit" ]]; then
+		run_pre_commit "$dir" "$target"
+		git -C "$dir" add -A
+	fi
+	commit_merge "$dir" "$target" "$subject"
+}
+
 merge_branch() {
 	local source="$1" target="$2" kind="$3" base_source="${4:-$1}" base_target="${5:-$2}"
 	local dir current rc output resolved subject by_rerere=""
@@ -787,7 +893,7 @@ merge_branch() {
 		if git -C "$dir" rev-parse -q --verify MERGE_HEAD > /dev/null 2>&1; then
 			if [[ -z "$(git -C "$dir" diff --name-only --diff-filter=U)" ]]; then
 				(( resolved )) && echo "  rerere: reused a recorded resolution for $resolved file(s)"
-				commit_merge "$dir" "$target" "$subject"
+				finish_merge "$dir" "$target" "$subject"
 				(( resolved )) && by_rerere=", resolved with rerere"
 				break
 			fi
@@ -807,6 +913,29 @@ merge_branch() {
 
 	if [[ $pause_after_merge -eq 1 ]]; then
 		pause_for_validation "$dir" "merging '$source' into '$target'"
+	fi
+}
+
+# The first hop of --continue: the merge may be in progress, done, or not started.
+resume_hop() {
+	local source="$1" target="$2" kind="$3" base_source="$4" base_target="$5" dir
+	build_worktree_map
+	dir=$(resolve_dir_for_branch "$target")
+	if git -C "$dir" rev-parse -q --verify MERGE_HEAD > /dev/null 2>&1; then
+		echo ""
+		echo "Continuing the merge of '$source' into '$target' that is in progress (dir: $dir)"
+		if [[ -n "$(git -C "$dir" diff --name-only --diff-filter=U)" ]]; then
+			handle_conflict "$dir" "$source" "$target"
+		else
+			finish_merge "$dir" "$target" ""
+		fi
+		echo "✓ Merged '$source' into '$target' (dir: $dir)"
+		[[ $pause_after_merge -eq 1 ]] && pause_for_validation "$dir" "merging '$source' into '$target'"
+	elif git merge-base --is-ancestor "refs/heads/$source" "refs/heads/$target"; then
+		echo ""
+		echo "'$target' already has '$source', moving on"
+	else
+		merge_branch "$source" "$target" "$kind" "$base_source" "$base_target"
 	fi
 }
 
@@ -856,6 +985,7 @@ print_feature_summary() {
 on_abort() {
 	echo "" >&2
 	echo "Aborted. The directory $invoke_dir was started on '$original_ref' (not restored)." >&2
+	print_stop_message
 	exit 130
 }
 
@@ -878,6 +1008,11 @@ restore_original_branch() {
 # ---------------------------------------------------------------------------
 # Parse arguments
 # ---------------------------------------------------------------------------
+if (( ${argv[(Ie)--continue]} )); then
+	[[ $# -eq 1 ]] || usage_error "--continue takes no other arguments"
+	continue_run=1
+	shift
+fi
 while [[ $# -gt 0 ]]; do
 	case $1 in
 		--dry-run|-n) dry_run=1; shift ;;
@@ -885,6 +1020,10 @@ while [[ $# -gt 0 ]]; do
 		--ours|-o) ours=1; shift ;;
 		--embargoed|-e) embargoed=1; shift ;;
 		--pause|-P) pause_after_merge=1; shift ;;
+		--pre-commit|-c)
+			[[ $# -ge 2 && -n "$2" ]] || usage_error "$1 needs a COMMAND"
+			pre_commit="$2"; shift 2 ;;
+		--pre-commit=*) pre_commit="${1#--pre-commit=}"; [[ -n "$pre_commit" ]] || usage_error "--pre-commit needs a COMMAND"; shift ;;
 		--force|-F) force=1; shift ;;
 		--message|-m)
 			[[ $# -ge 2 && -n "$2" ]] || usage_error "$1 needs a MESSAGE"
@@ -906,7 +1045,13 @@ done
 # ---------------------------------------------------------------------------
 # Argument checks (no git yet)
 # ---------------------------------------------------------------------------
-if [[ $embargoed -eq 1 ]]; then
+if (( dry_run )) && [[ -n "$pre_commit" ]]; then
+	usage_error "--pre-commit cannot be used with --dry-run"
+fi
+
+if (( continue_run )); then
+	:
+elif [[ $embargoed -eq 1 ]]; then
 	[[ ${#branches[@]} -ge 1 ]] || usage_error "--embargoed needs at least one generation branch"
 elif [[ ${#branches[@]} -eq 0 ]]; then
 	usage_error "At least two branches are required (or use --embargoed)"
@@ -933,6 +1078,24 @@ done
 
 if ! git rev-parse --git-dir > /dev/null 2>&1; then
 	echo "Error: Not in a git repository" >&2
+	exit 1
+fi
+
+state_file="${$(git rev-parse --git-common-dir):A}/gbbmf-state"
+if (( continue_run )); then
+	if [[ ! -f "$state_file" ]]; then
+		echo "Error: no merge forward to continue in this repository" >&2
+		exit 1
+	fi
+	source "$state_file"
+	branches=("${(@)st_branches}")
+	allow_ahead=$st_allow_ahead ours=$st_ours embargoed=$st_embargoed pause_after_merge=$st_pause
+	force=$st_force feature="$st_feature" fork_remote="$st_fork_remote"
+	message="$st_message" merge_subject="$st_merge_subject" pre_commit="$st_pre_commit"
+elif [[ -f "$state_file" ]] && (( ! dry_run )); then
+	source "$state_file"
+	echo "Error: an unfinished merge forward is saved (${st_branches[*]})" >&2
+	echo "run 'gbbmf --continue' to finish it, or delete $state_file to drop it" >&2
 	exit 1
 fi
 
@@ -970,8 +1133,8 @@ if [[ -n "$feature" ]]; then
 		twin_existing[$chain_first]=1
 		twin_created[${feat_of[$chain_first]}]=1
 	fi
-	# --force: every other feature branch that exists is used as it is
-	if (( force )); then
+	# --force (and --continue): every other feature branch that exists is used as it is
+	if (( force || continue_run )); then
 		for b in "${all_branches[@]}"; do
 			branch_exists "${feat_of[$b]}" || continue
 			twin_existing[$b]=1
@@ -980,6 +1143,11 @@ if [[ -n "$feature" ]]; then
 	fi
 fi
 
+if (( continue_run )); then
+	validate_continue
+	fail_if_problems
+	echo "Continuing merge forward (${branches[*]}), from merge $st_position of ${#hop_source[@]}"
+else
 # 1. Local validation: exist, upstream, clean.
 validate_local
 fail_if_problems
@@ -1012,23 +1180,37 @@ if [[ $dry_run -eq 1 ]]; then
 	print_push_commands
 	exit 0
 fi
+fi
 
 # 5. Merge.
 trap on_abort INT
-echo ""
-echo "Starting: ${#hop_source[@]} merge(s)"
+start_hop=1
+if (( continue_run )); then
+	start_hop=$st_position
+else
+	echo ""
+	echo "Starting: ${#hop_source[@]} merge(s)"
+fi
 
-for (( i = 1; i <= ${#hop_source[@]}; i++ )); do
+for (( i = start_hop; i <= ${#hop_source[@]}; i++ )); do
+	save_state $i
 	if [[ -n "$feature" ]]; then
 		create_feature_branch "${hop_source[$i]}"
 		create_feature_branch "${hop_target[$i]}"
-		merge_branch "$(plan_name "${hop_source[$i]}")" "$(plan_name "${hop_target[$i]}")" "${hop_kind[$i]}" "${hop_source[$i]}" "${hop_target[$i]}"
+		if (( continue_run && i == start_hop )); then
+			resume_hop "$(plan_name "${hop_source[$i]}")" "$(plan_name "${hop_target[$i]}")" "${hop_kind[$i]}" "${hop_source[$i]}" "${hop_target[$i]}"
+		else
+			merge_branch "$(plan_name "${hop_source[$i]}")" "$(plan_name "${hop_target[$i]}")" "${hop_kind[$i]}" "${hop_source[$i]}" "${hop_target[$i]}"
+		fi
+	elif (( continue_run && i == start_hop )); then
+		resume_hop "${hop_source[$i]}" "${hop_target[$i]}" "${hop_kind[$i]}" "${hop_source[$i]}" "${hop_target[$i]}"
 	else
 		merge_branch "${hop_source[$i]}" "${hop_target[$i]}" "${hop_kind[$i]}"
 	fi
 done
 
 trap - INT
+rm -f "$state_file"
 
 # 6. Finish.
 echo ""

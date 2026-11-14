@@ -632,6 +632,116 @@ t "gbbmfa: -m is passed on to the merges" '
 	[[ "$(git -C $W log -1 --format=%s main)" == "merge: Msg for all" ]]
 '
 
+# ---------------------------------------------------------------------------
+# --pre-commit and --continue
+# Runs the script with a terminal (script) and sends KEYS (a line) once the merge is waiting.
+# Sets out and rc.
+run_tty() {
+	local keys=$1; shift
+	set +e
+	out=$( ( for i in {1..150}; do git -C $W rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1 && break; sleep 0.2; done
+		sleep 1.5; echo "$keys"; sleep 4 ) | script -q /dev/null zsh -c "cd $W && $SCRIPT $*" 2>&1 )
+	rc=$?
+	set -e
+	[[ -n "$DEBUG" ]] && print -r -- "$out" | sed "s/^/    | /"
+	return 0
+}
+state_file() { print -r -- $W/.git/gbbmf-state }
+
+t "pre-commit: not with --dry-run, --continue takes no arguments, nothing to continue" '
+	run --pre-commit true --dry-run 7.0.x main; expect_rc 1
+	expect_out "--pre-commit cannot be used with --dry-run"
+	run --continue 7.0.x; expect_rc 1; expect_out "--continue takes no other arguments"
+	run --continue; expect_rc 1; expect_out "no merge forward to continue"
+	run --pre-commit; expect_rc 1; expect_out "needs a COMMAND"
+'
+
+t "pre-commit: runs in the merge, its changes are added and signed, state is removed" '
+	commit_on $W main other.txt
+	commit_on $W 7.0.x fix.txt
+	run --allow-ahead --pre-commit "echo generated > gen.txt" 7.0.x main; expect_rc 0
+	expect_out "pre-commit: echo generated"
+	has_file main gen.txt
+	has_file main fix.txt
+	[[ "$(git -C $W log -1 --format=%s main)" == "merge: change fix.txt on 7.0.x" ]]
+	git -C $W cat-file commit main | grep -q "^gpgsig"
+	git -C $W log -1 --format=%B main | grep -q "^Signed-off-by:"
+	[[ -z "$(git -C $W status --porcelain)" ]]
+	[[ ! -e $(state_file) ]]
+'
+
+t "pre-commit: ignored files stay ignored" '
+	commit_on $W main other.txt
+	echo "*.log" > $W/.gitignore; git -C $W add .gitignore; git -C $W commit -qm ignore
+	git -C $W push -q oss main
+	commit_on $W 7.0.x fix.txt
+	run --allow-ahead --pre-commit "touch build.log; echo g > gen.txt" 7.0.x main; expect_rc 0
+	has_file main gen.txt
+	lacks_file main build.log
+'
+
+t "pre-commit: not run for a fast-forward" '
+	commit_on $W 7.0.x fix.txt
+	run --pre-commit "touch $R/ran" 7.0.x main; expect_rc 0
+	[[ ! -e $R/ran ]]
+	contains 7.0.x main
+'
+
+t "pre-commit: runs for every merged branch" '
+	commit_on $W main other.txt
+	git -C $W push -q oss main
+	commit_on $W embargoed/active/main other2.txt
+	commit_on $W 7.0.x fix.txt
+	run --allow-ahead --pre-commit "echo x >> $R/ran" 7.0.x main embargoed/active/main; expect_rc 0
+	[[ $(wc -l < $R/ran) -eq 2 ]]
+'
+
+t "pre-commit: a failure waits, Enter commits what is there" '
+	commit_on $W main other.txt
+	commit_on $W 7.0.x fix.txt
+	run_tty "" --allow-ahead --pre-commit "\"echo partial > gen.txt; exit 3\"" 7.0.x main
+	expect_out "The pre-commit command failed \(exit 3\) for main"
+	expect_out "Open another console"
+	expect_out "Done!"
+	has_file main gen.txt
+	[[ ! -e $(state_file) ]]
+'
+
+t "pre-commit: abort leaves the merge in progress, --continue runs the command again" '
+	commit_on $W main other.txt
+	commit_on $W 7.0.x fix.txt
+	run_tty a --allow-ahead --pre-commit "\"test -f $R/ok && echo fixed > gen.txt\"" 7.0.x main
+	expect_out "The pre-commit command failed"
+	expect_out "Aborted. The merge into main is still in progress"
+	expect_out "To finish: gbbmf --continue"
+	[[ $rc -ne 0 ]]
+	git -C $W rev-parse -q --verify MERGE_HEAD > /dev/null
+	[[ -e $(state_file) ]]
+	run 7.0.x main; expect_rc 1; expect_out "an unfinished merge forward is saved"
+	touch $R/ok
+	run --continue; expect_rc 0
+	expect_out "in progress"
+	has_file main gen.txt
+	[[ ! -e $(state_file) ]]
+	! git -C $W rev-parse -q --verify MERGE_HEAD
+'
+
+t "continue: a merge committed by hand is skipped, the rest of the chain goes on" '
+	commit_on $W main other.txt
+	git -C $W push -q oss main
+	commit_on $W embargoed/active/main other2.txt
+	commit_on $W 7.0.x fix.txt
+	run_tty a --allow-ahead --pre-commit "\"test -f $R/ok\"" 7.0.x main embargoed/active/main
+	[[ $rc -ne 0 ]]
+	git -C $W add -A; git -C $W commit -q -s -m "by hand"
+	git -C $W checkout -q 7.0.x
+	touch $R/ok
+	run --continue; expect_rc 0
+	expect_out "already has"
+	has_file embargoed/active/main fix.txt
+	[[ ! -e $(state_file) ]]
+'
+
 echo ""
 echo "passed: $pass, failed: $fail"
 [[ $fail -eq 0 ]]
