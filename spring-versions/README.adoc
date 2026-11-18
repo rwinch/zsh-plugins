@@ -10,7 +10,7 @@ Spring project pages (e.g. https://spring.io/projects/spring-security#support) l
 
 * Groups generations into `OSS` (still within its OSS support window) and `COMMERCIAL` (OSS window closed, commercial support still active)
 * Drops generations whose commercial support has already ended
-* Shows the current patch version and the branch for each generation (the newest OSS generation is `main`)
+* Shows the current patch version and the branch for each generation (the newest OSS generation is `main`, and the spring-session `2021.2.x` generation is the `2.7.x` branch)
 * Defaults the project to the current directory's git remote, but accepts an explicit override
 * Tab-delimited text output by default, or JSON with `--json`
 * Optional `--type` filter to show only OSS or only commercial generations

@@ -221,13 +221,15 @@ fi
 
 today=$(date +%Y-%m-%d)
 
-generations=$(echo "$response" | jq --arg today "$today" '
+generations=$(echo "$response" | jq --arg today "$today" --arg project "$project" '
+	# Generations whose API name is not the git branch name, keyed by "project/generation"
+	def branch_overrides: { "spring-session/2021.2.x": "2.7.x" };
 	def with_branch:
 		(length - 1) as $lastIdx
 		| to_entries
 		| map(
 				.value as $g
-				| $g + { branch: (if (.key == $lastIdx and $g.type == "OSS") then "main" else $g.generation end) }
+				| $g + { branch: (if (.key == $lastIdx and $g.type == "OSS") then "main" else (branch_overrides[$project + "/" + $g.generation] // $g.generation) end) }
 			);
 	[
 		.["_embedded"].generations[]
