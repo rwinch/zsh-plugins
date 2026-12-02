@@ -12,6 +12,7 @@ opts=(
 	'(-n --dry-run)'{-n,--dry-run}'[validate and print what would happen, change nothing]'
 	'(-a --allow-ahead)'{-a,--allow-ahead}'[let any branch in the chain be ahead of its upstream]'
 	'(-o --ours)'{-o,--ours}'[record across hops with git merge -s ours]'
+	'--no-fixes[do not carry Fixes CVE-... into the merge messages]'
 	'(-e --embargoed)'{-e,--embargoed}'[arguments are OSS generation branches, also merge embargoed branches]'
 	'(-f --feature)'{-f,--feature}'[merge the feature branches of the branches (selects them, creates nothing)]:feature name: '
 	'(-m --message)'{-m,--message}'[subject of every merge commit, prefixed with merge: (required when more than one commit is merged)]:message: '

@@ -368,6 +368,64 @@ t "message: a subject that is already prefixed is not prefixed twice" '
 	[[ "$(git -C $W log -1 --format=%s main)" == "merge: Already prefixed" ]]
 '
 
+# A commit with a body on a branch (the subject is "change <file> on <branch>")
+commit_body() {
+	git -C $1 checkout -q $2
+	echo "$2 $RANDOM" >> $1/$3
+	git -C $1 add $3
+	git -C $1 commit -qm "change $3 on $2" -m "$4"
+}
+
+t "fixes: the Fixes line of the commit is the body of the merge, as written" '
+	commit_body $W 7.0.x fix.txt "Fixes cve-2026-1234"
+	commit_on $W main other.txt
+	run --allow-ahead 7.0.x main; expect_rc 0
+	[[ "$(git -C $W log -1 --format=%s main)" == "merge: change fix.txt on 7.0.x" ]]
+	[[ "$(git -C $W log -1 --format=%b main | sed -n 1p)" == "Fixes cve-2026-1234" ]]
+'
+
+t "fixes: the case of the line is kept, and a CVE named twice is carried once" '
+	commit_body $W 7.0.x a.txt "FIXES CVE-2026-1111"
+	commit_body $W 7.0.x b.txt "Fixes cve-2026-1111
+Fixes CVE-2026-2222"
+	commit_on $W main other.txt
+	run --allow-ahead -m "Fix the things" 7.0.x main; expect_rc 0
+	[[ "$(git -C $W log -1 --format=%s main)" == "merge: Fix the things" ]]
+	[[ "$(git -C $W log -1 --format=%b main | sed -n 1p)" == "FIXES CVE-2026-1111" ]]
+	[[ "$(git -C $W log -1 --format=%b main | sed -n 2p)" == "Fixes CVE-2026-2222" ]]
+	[[ "$(git -C $W log -1 --format=%B main | grep -ci "fixes cve")" == 2 ]]
+'
+
+t "fixes: a CVE that the subject names is not repeated in the body" '
+	git -C $W checkout -q 7.0.x
+	echo n > $W/n; git -C $W add n; git -C $W commit -qm "Fixes CVE-2026-3333" -m "Fixes CVE-2026-3333"
+	commit_on $W main other.txt
+	run --allow-ahead 7.0.x main; expect_rc 0
+	[[ "$(git -C $W log -1 --format=%s main)" == "merge: Fixes CVE-2026-3333" ]]
+	[[ "$(git -C $W log -1 --format=%b main | grep -ci "fixes cve")" == 0 ]]
+'
+
+t "fixes: no Fixes line, no body" '
+	commit_on $W 7.0.x fix.txt
+	commit_on $W main other.txt
+	run --allow-ahead 7.0.x main; expect_rc 0
+	[[ "$(git -C $W log -1 --format=%b main | grep -vc "^\(Signed-off-by:.*\)\?$")" == 0 ]]
+'
+
+t "fixes: --no-fixes leaves the body out" '
+	commit_body $W 7.0.x fix.txt "Fixes cve-2026-1234"
+	commit_on $W main other.txt
+	run --allow-ahead --no-fixes 7.0.x main; expect_rc 0
+	[[ "$(git -C $W log -1 --format=%b main | grep -ci "fixes cve")" == 0 ]]
+'
+
+t "fixes: an --ours hop carries nothing, so it has no body" '
+	commit_body $W 7.0.x deps.txt "Fixes cve-2026-1234"
+	run --ours 7.0.x main; expect_rc 0
+	[[ "$(git -C $W log -1 --format=%s main)" == "merge(ours): change deps.txt on 7.0.x" ]]
+	[[ "$(git -C $W log -1 --format=%b main | grep -ci "fixes cve")" == 0 ]]
+'
+
 # A conflict stops at the prompt; resolve it from "another terminal" and press Enter.
 t "conflict: prompt appears and resume works" '
 	commit_on $W main f

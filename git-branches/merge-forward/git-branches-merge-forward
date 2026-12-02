@@ -6,6 +6,7 @@ source "${0:A:h:h}/lib/gbb-names.zsh"
 dry_run=0                # --dry-run
 allow_ahead=0            # --allow-ahead
 ours=0                   # --ours
+no_fixes=0               # --no-fixes
 embargoed=0              # --embargoed
 pause_after_merge=0      # --pause
 feature=""               # --feature
@@ -15,6 +16,7 @@ continue_run=0           # --continue
 state_file=""            # where the run is saved (in the git directory)
 cur_pos=0                # index of the hop being merged
 merge_subject=""         # text of the merge subjects (the original commit or --message), empty: git's default
+typeset -a merge_fixes   # the "Fixes CVE-..." lines of the commits that are merged forward, as written
 typeset -a unsigned_commits  # "target<TAB>sha<TAB>subject" of the merges that could not be signed
 typeset -a branches      # positional args, in order
 
@@ -98,6 +100,10 @@ OPTIONS:
                        MESSAGE" for --ours hops). Without it the subject comes from the
                        commit being merged forward, "merge: <its subject>", so it is
                        required when the oldest branch brings in more than one commit.
+  --no-fixes           Do not carry "Fixes CVE-..." into the merge messages. By default the
+                       lines that the commits being merged forward have ("Fixes cve-2026-1234",
+                       as written) are the body of every merge commit, except for --ours
+                       hops, so that the merge says that the fix is for the branch.
   --pre-commit, -c COMMAND
                        Merge without committing, run COMMAND (with sh, in the worktree of
                        the branch, output shown), add everything (git add -A, ignored
@@ -471,6 +477,32 @@ check_up_to_date() {
 	done
 }
 
+# The "Fixes CVE-..." lines of the commits of a range (merges left out), as they are written, the
+# oldest first. A CVE that is named twice, in any case, is carried once with its first spelling.
+collect_fixes() {
+	local range="$1" m key
+	local -A seen
+	merge_fixes=()
+	(( no_fixes )) && return 0
+	for m in ${(f)"$(git log --no-merges --reverse --format=%B "$range" 2>/dev/null | grep -oiE '\bfixes[[:space:]]+cve-[0-9]{4}-[0-9]{4,}')"}; do
+		key="${(L)m##*[[:space:]]}"
+		[[ -n "${seen[$key]}" ]] && continue
+		seen[$key]=1
+		merge_fixes+=("$m")
+	done
+}
+
+# A merge message: the subject, then the Fixes lines that the subject does not name already.
+message_of() {
+	local subject="$1" f body=""
+	[[ -n "$subject" ]] || return 0
+	for f in "${merge_fixes[@]}"; do
+		[[ "${(L)subject}" == *"${(L)f##*[[:space:]]}"* ]] && continue
+		body+="${body:+$nl}$f"
+	done
+	print -rn -- "$subject${body:+$nl$nl$body}"
+}
+
 # The subject of the merge commits comes from the commit that is merged forward (the commits the
 # oldest branch brings into the next one), or from --message. More than one commit needs a message.
 # With a cherry-pick the commits are remembered: they are the ones that must be picked.
@@ -494,6 +526,7 @@ validate_message() {
 			problem "$src has no commits to merge forward and cherry-pick"
 		fi
 	fi
+	collect_fixes "$tgt..$src"
 	if [[ -n "$message" ]]; then
 		merge_subject="$message"
 		return 0
@@ -716,7 +749,8 @@ save_state() {
 		print -r -- "st_branches=(${(j: :)${(@q)branches}})"
 		print -r -- "st_allow_ahead=$allow_ahead st_ours=$ours st_embargoed=$embargoed st_pause=$pause_after_merge"
 		print -r -- "st_feature=${(q)feature}"
-		print -r -- "st_message=${(q)message} st_merge_subject=${(q)merge_subject} st_pre_commit=${(q)pre_commit}"
+		print -r -- "st_message=${(q)message} st_merge_subject=${(q)merge_subject} st_pre_commit=${(q)pre_commit} st_no_fixes=$no_fixes"
+		print -r -- "st_fixes=(${(j: :)${(@q)merge_fixes}})"
 		print -r -- "st_orig=(${(j: :)${(@q)orig_commits}}) st_pick_before=${(q)pick_before}"
 		print -r -- "st_position=$cur_pos"
 	} > "$state_file"
@@ -806,7 +840,7 @@ merge_branch() {
 			cmd+=(-s ours --no-ff -m "$subject" "$source")
 		else
 			if [[ -n "$merge_subject" ]]; then
-				subject="merge: $merge_subject"
+				subject="$(message_of "merge: $merge_subject")"
 			elif [[ "$msg_source" != "$source" || "$msg_target" != "$target" ]]; then
 				# embargoed branches read as their generation branches in history
 				subject="Merge branch '$msg_source' into '$msg_target'"
@@ -873,7 +907,7 @@ handle_pick_conflict() {
 # Everything is in the index: run --pre-commit, add everything, commit with the original message.
 finish_pick() {
 	local dir="$1" target="$2" reuse="" subject=""
-	if [[ ${#orig_commits[@]} -eq 1 ]]; then reuse="${orig_commits[1]}"; else subject="$merge_subject"; fi
+	if [[ ${#orig_commits[@]} -eq 1 ]]; then reuse="${orig_commits[1]}"; else subject="$(message_of "$merge_subject")"; fi
 	if [[ -n "$pre_commit" ]]; then
 		run_pre_commit "$dir" "$target"
 		git -C "$dir" add -A
@@ -1010,6 +1044,7 @@ while [[ $# -gt 0 ]]; do
 		--dry-run|-n) dry_run=1; shift ;;
 		--allow-ahead|-a) allow_ahead=1; shift ;;
 		--ours|-o) ours=1; shift ;;
+		--no-fixes) no_fixes=1; shift ;;
 		--embargoed|-e) embargoed=1; shift ;;
 		--pause|-P) pause_after_merge=1; shift ;;
 		--pre-commit|-c)
@@ -1103,6 +1138,7 @@ if (( continue_run )); then
 	allow_ahead=$st_allow_ahead ours=$st_ours embargoed=$st_embargoed pause_after_merge=$st_pause
 	feature="$st_feature"
 	message="$st_message" merge_subject="$st_merge_subject" pre_commit="$st_pre_commit"
+	no_fixes=$st_no_fixes merge_fixes=("${(@)st_fixes}")
 	orig_commits=("${(@)st_orig}") pick_before="$st_pick_before"
 	split_chains
 elif [[ -f "$state_file" ]] && (( ! dry_run )); then

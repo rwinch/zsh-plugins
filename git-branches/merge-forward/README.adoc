@@ -66,6 +66,7 @@ git branches-merge-forward --continue
 | `--feature FEATURE` | `-f` | Merge the feature branches of the branches instead of the branches. It only selects them, nothing is created or switched. See <<feature-branches,Feature branches>>.
 | `--message MESSAGE` | `-m` | The subject of every merge commit is `merge: MESSAGE` (`merge(ours): MESSAGE` for `--ours` hops). Required when the oldest branch brings in more than one commit. See <<merge-commits,Merge commits>>.
 | `--pause` | `-P` | After each merge, stop so that the result can be validated, and say which directory to do it in.
+| `--no-fixes` | | Do not carry `Fixes CVE-...` into the merge messages. See <<merge-commits,Merge commits>>.
 | `--pre-commit COMMAND` | `-c` | Merge without committing, run `COMMAND`, add everything and commit. See <<pre-commit,Pre-commit command>>. Not allowed with `--dry-run`.
 | `--continue` | | Carry on with the run that stopped. Takes no other arguments. See <<pre-commit,Pre-commit command>>.
 | `--help` | `-h` | Display the help message.
@@ -117,6 +118,8 @@ The subject comes from the commits that the oldest branch brings into the next b
 | `--message MESSAGE` | `merge: MESSAGE` (`merge(ours): MESSAGE`), also when there is only one commit.
 | No commit (the oldest branch brings nothing into the next one) | git's own message, and `merge(ours): <source> into <target>` for `--ours` hops.
 |===
+
+**Fixes lines.** The lines `Fixes CVE-2026-1234` that the commits being merged forward have, in the subject or the body, are the body of every merge commit, copied as they are written (`Fixes cve-2026-1234` stays in lower case). A CVE that is named twice is carried once, and one that the subject names already is not repeated. This is so that `ensure-cve-issues` of https://github.com/spring-io/spring-security-actions[spring-security-actions] sees that the fix is for the branch: it makes the issue of a fix that came in through a merge only if the message of the merge says `Fixes CVE-...`. A `--ours` hop has no body, because it carries nothing, and `--no-fixes` leaves it out of the others (for branches that the CVE does not affect).
 
 The count is taken once, for the oldest branch, before anything is merged, so a message is never asked for halfway through a run.
 
